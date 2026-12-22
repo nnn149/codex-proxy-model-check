@@ -1,6 +1,7 @@
 mod fingerprint;
 mod gateway;
 mod history;
+mod html;
 mod pelican;
 #[cfg(test)]
 mod rpc_test;
@@ -103,14 +104,20 @@ fn registration() -> ManagementRegistration {
             },
             response_content_types: vec![JSON.into()],
         })
+        .chain(html::routes())
         .collect(),
-        resources: ["web/index.html", "web/app.js", "web/app.css"]
-            .into_iter()
-            .map(|path| ManagementResource {
-                path: path.into(),
-                public: false,
-            })
-            .collect(),
+        resources: [
+            "web/index.html",
+            "web/app.js",
+            "web/app.css",
+            "web/full-preview.js",
+        ]
+        .into_iter()
+        .map(|path| ManagementResource {
+            path: path.into(),
+            public: false,
+        })
+        .collect(),
         pages: vec![ManagementPage {
             id: "model-check".into(),
             title: "模型评测".into(),
@@ -126,7 +133,19 @@ async fn handle(
     app: Arc<App>,
     call: TypedCall<ManagementRequest>,
 ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
-    let (status, body) = match route(&app, &call).await {
+    let resolved = if call.request.method == "GET"
+        && matches!(
+            call.request.path.as_str(),
+            "api/html-preview" | "api/html-download"
+        ) {
+        match html::response(&app, &call) {
+            Ok(response) => return Ok(response),
+            Err(error) => Err(error),
+        }
+    } else {
+        route(&app, &call).await
+    };
+    let (status, body) = match resolved {
         Ok(value) => (200, value),
         Err((status, message)) => (status, json!({"error": message})),
     };
@@ -157,7 +176,14 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> ApiResult<Valu
         ("POST", "api/history-page") => {
             app.history.list(decode::<history::PageInput>(call)?.offset)
         }
-        ("POST", "api/history-detail") => app.history.detail(&decode::<history::IdInput>(call)?.id),
+        ("POST", "api/history-detail") => {
+            let input: history::IdInput = decode(call)?;
+            let mut detail = app.history.detail(&input.id)?;
+            if detail["record"]["kind"] == "pelican" && detail["record"]["state"] == "completed" {
+                detail["links"] = html::links(call, &input.id).unwrap_or(Value::Null);
+            }
+            Ok(detail)
+        }
         ("POST", "api/history-delete") => {
             let input: history::IdInput = decode(call)?;
             let result = app.history.delete(&input.id)?;

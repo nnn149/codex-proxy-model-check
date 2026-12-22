@@ -76,20 +76,23 @@
     <header class="panel-head">
       <div class="panel-title">
         <span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M9 10v9M15 10v9"/></svg></span>
-        <div><h2 id="history-title">评测结果</h2><p>当前页面记录 · 点击任一行查看详情</p></div>
+        <div><h2 id="history-title">评测结果</h2><p>当前测试和已保存记录 · 点击任一行查看详情</p></div>
       </div>
-      <span id="result-count" class="tag tag-neutral">0 条记录</span>
+      <button id="history-refresh" type="button" class="secondary">刷新记录</button><span id="result-count" class="tag tag-neutral">0 条记录</span>
     </header>
     <output id="status" role="status" aria-live="polite"></output>
     <div class="result-table">
-      <div class="result-row table-heading" aria-hidden="true"><span>模型</span><span>评测类型</span><span>状态</span><span>评测摘要</span><span>耗时</span><span>操作</span></div>
+      <div class="result-row table-heading" aria-hidden="true"><span>模型 / 类型</span><span>账号 / Key</span><span>状态</span><span>结果</span><span>时间 / 耗时</span><span>操作</span></div>
       <nav id="result-tabs" aria-label="按模型查看结果" class="result-rows"></nav>
       <div id="result-empty" class="empty-result"><span class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="3"/><path d="M9 8h6M9 12h6M9 16h3"/></svg></span><strong>暂无评测结果</strong><span>添加模型后开始评测，结果将显示在此处</span></div>
     </div>
+    <p id="history-status" class="field-note" role="status"></p>
+    <div class="actions" id="history-pages" hidden><button class="secondary" id="history-prev" type="button">上一页</button><button class="secondary" id="history-next" type="button">下一页</button></div>
   </section>
 
   <section id="result" class="panel detail-panel" hidden aria-labelledby="result-title">
     <header class="panel-head"><div><div class="eyebrow">结果详情</div><h2 id="result-title" tabindex="-1">测试结果</h2></div><span class="tag tag-neutral">单次评测</span></header>
+    <div id="delete-actions" class="actions" hidden><button id="history-delete" type="button" class="secondary">删除记录</button><button id="history-confirm" type="button" class="secondary" hidden>确认删除</button><button id="history-cancel" type="button" class="secondary" hidden>取消</button></div>
     <p id="result-error" class="result-error" hidden></p>
     <div class="detail-layout">
       <div class="detail-meta">
@@ -102,21 +105,15 @@
         <p class="field-note">候选仅代表参考库中的相似程度，不证明真实模型身份</p>
       </div>
       <div id="preview-wrap" class="preview-area" hidden>
-        <div class="preview-head"><h3 class="subhead">SVG 预览</h3><span class="tag tag-neutral">安全隔离</span></div>
-        <img id="preview" alt="安全的鹈鹕 SVG 动画预览" hidden>
-        <p id="preview-warning" class="field-note"></p>
-        <div class="actions"><button id="replay" class="secondary" type="button">重新播放</button><button id="copy" class="secondary" type="button">复制原始 HTML</button><button id="download" class="secondary" type="button" hidden>下载原始 HTML</button></div>
+        <div class="preview-head"><h3 class="subhead">完整 HTML</h3><span class="tag tag-neutral">在隔离窗口预览</span></div>
+        <p class="field-note">完整 HTML 在独立页面中播放；下载文件不受隔离保护，请谨慎打开。</p>
+        <div class="actions"><button id="full-preview" class="primary" type="button">完整预览</button><button id="copy" class="secondary" type="button">复制原始 HTML</button><button id="download" class="secondary" type="button">下载原始 HTML</button></div>
         <details><summary>查看原始 HTML</summary><pre id="source" tabindex="0"></pre></details>
       </div>
     </div>
   </section>
-  <section class="panel" id="history">
-    <header class="panel-head"><div><div class="eyebrow">历史</div><h2>评测历史</h2></div><button class="secondary" id="history-refresh" type="button">刷新历史</button></header>
-    <p id="history-status" class="field-note" role="status" aria-live="polite"></p>
-    <div id="history-records"></div>
-    <div class="actions" id="history-pages" hidden><button class="secondary" id="history-prev" type="button">上一页</button><button class="secondary" id="history-next" type="button">下一页</button></div>
-  </section>
 </main>
+<script src="./full-preview.js" defer></script>
 <script src="./app.js" defer></script>
 </body>
 </html>

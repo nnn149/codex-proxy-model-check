@@ -11,11 +11,11 @@ const css = fs.readFileSync(path.join(root,'app.css'),'utf8');
 for (const token of ['--z-card-bg','--z-button-primary-bg','--z-table-row-stripe-bg','--z-input-bg']) assert(css.includes('var('+token),token);
 assert.match(entry,/id="result-tabs"/); assert.doesNotMatch(entry,/class="hero"/);
 assert.doesNotMatch(entry, /<(?:iframe|frame|object|embed|template)\b/i);
-assert.match(entry, /<img id="preview"/);
+assert.doesNotMatch(entry, /<img id="preview"/);
 class Element {
   constructor(tag) {this.tag=tag;this.children=[];this.value='';this.textContent='';this.dataset={};this.events={};}
   append(...els) {if(this.tag==='select'&&!this.children.length)this.value=els[0].value;this.children.push(...els);}
-  replaceChildren(){this.children=[];}
+  replaceChildren(...children){this.children=children;}
   get childElementCount(){return this.children.length;}
   removeAttribute(name){delete this[name];}
   addEventListener(name,handler){this.events[name]=handler;}
@@ -24,20 +24,13 @@ class Element {
   setAttribute(name,value){this[name]=value;}
   remove(){}
 }
-function el(localName, entries={}, childNodes=[]) {return {nodeType:1,localName,attributes:Object.entries(entries).map(([name,value])=>({name,value})),childNodes};}
-const svg=el('svg',{viewBox:'0 0 10 10',onload:'self.bad = true'},[
-  el('script'),
-  el('foreignObject',{},[el('iframe',{src:'https://example.test/'})]),
-  el('use',{href:'https://example.test/object.svg#id'}),
-  el('use',{href:'#valid'}),
-  el('animateTransform',{attributeName:'transform',values:'0 0;0 1;0 0'}),
-]);
-const parsed={querySelector:s=>s==='svg'?svg:s.startsWith('script')?svg.childNodes[0]:null,querySelectorAll:()=>[]};
 const entries=new Map([...entry.matchAll(/<(\w+)[^>]* id="([^"]+)"/g)].map(([,tag,id])=>[id,new Element(tag)]));
 const doc={
   getElementById:id=>{assert(entries.has(id),id); return entries.get(id);},
-  createElement:tag=>tag==='template'?{content:parsed}:new Element(tag),
+  createElement:tag=>new Element(tag),
 };
+const opened=[], downloaded=[];
+const links={preview_path:'/preview',download_path:'/download',origin:'https://example.test'};
 let busyStatus=false;
 let calls=[], jobStates=new Map(), failStatus=false, partial=false, counter=0;
 let totalRecords=51;
@@ -55,8 +48,9 @@ win.codexProxyPlugin={request:async req=>{
       assert.equal(data.offset,50);
       response={total:51,records:[{id:'old',account_name:'旧账号',key_name:'旧 Key',model:'历史模型',kind:'pelican',state:'completed',result:{elapsed_ms:1}}]};break;
     case 'api/history-detail':
+      if (data.id==='one') { response={record:history[0]};break; }
       assert.equal(data.id,'old');
-      response={record:{id:'old',kind:'pelican',model:'历史模型',account_name:'旧账号',key_name:'旧 Key',prompt:'旧提示词',result:{html:'<svg></svg><script>no</script>'}}};break;
+      response={record:{id:'old',kind:'pelican',model:'历史模型',account_name:'旧账号',key_name:'旧 Key',prompt:'旧提示词',result:{html:'<svg></svg><script>no</script>'}},links};break;
     case 'api/history-delete': totalRecords=0;history=history.filter(r=>r.id!==data.id);response={deleted:true};break;
     case 'api/accounts': response={accounts:[{id:'A',name:'A',enabled:true},{id:'B',name:'B',enabled:false}],keys:[{id:'K',name:'K'}]};break;
     case 'api/models': response={models:[{id:'M'}]};break;
@@ -78,31 +72,27 @@ win.codexProxyPlugin={request:async req=>{
 }};
 const sleep=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
-  vm.runInNewContext(app,{document:doc,window:win,TextDecoder,setTimeout:(callback)=>callback()}, {filename:'app.js'});
+  vm.runInNewContext(app,{document:doc,window:win,TextDecoder,openFullPreview:async x=>opened.push(x),downloadFullHtml:async x=>downloaded.push(x),clearTimeout:()=>{},setTimeout:(callback)=>callback()}, {filename:'app.js'});
   await sleep();
   assert.deepEqual(calls.filter(c=>c[0]!=='api/history'),[['api/accounts','GET',undefined],['api/models','POST',{key_id:'K'}]]);
   entries.get('history-next').fire('click'); await sleep();
-  const old = entries.get('history-records').children[0];
-  const detail = old.children.find(node=>node.tag==='details');
-  detail.open=true; detail.fire('toggle'); await sleep();
-  assert.match(detail.children[1].textContent,/旧提示词/);
-  assert.equal(detail.children[2].textContent,'<svg></svg><script>no</script>');
-  old.children.at(-1).children[0].fire('click'); await sleep();
+  entries.get('result-tabs').children[0].fire('click'); await sleep();
   assert.match(entries.get('result-title').textContent,/历史模型/);
-  assert.match(entries.get('preview').src,/^data:image\/svg\+xml/);
-  assert.doesNotMatch(decodeURIComponent(entries.get('preview').src),/<script|foreignObject/i);
+  assert.match(entries.get('summary').children.map(node=>node.textContent).join(' '),/旧提示词/);
+  assert.equal(entries.get('source').textContent,'<svg></svg><script>no</script>');
+  entries.get('full-preview').fire('click'); entries.get('download').fire('click'); await sleep();
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)),[links]); assert.deepEqual(JSON.parse(JSON.stringify(downloaded)),[links]);
   entries.get('history-prev').fire('click'); await sleep();
-  const record = entries.get('history-records').children[0];
-  const rowText = record.children.map(node=>node.textContent).join(' ');
-  assert.match(rowText,/账号快照.*测试 Key 快照/);
-  assert.match(rowText,/HTTP 429.*调用受限/);
-  assert.doesNotMatch(rowText,/secret-not-visible/);
-  const actions=record.children.at(-1).children;
-  actions[0].fire('click'); assert.equal(actions[1].hidden,false);
+  const record = entries.get('result-tabs').children[0];
+  assert.match(record.children[1].textContent,/账号快照/);
+  assert.match(record.children[1].children[0].textContent,/测试 Key 快照/);
+  assert.doesNotMatch(JSON.stringify(record),/secret-not-visible/);
+  record.fire('click'); await sleep();
+  entries.get('history-delete').fire('click'); assert.equal(entries.get('history-confirm').hidden,false);
   assert(!calls.some(c=>c[0]==='api/history-delete'));
-  actions[2].fire('click'); assert.equal(actions[1].hidden,true);
-  actions[0].fire('click'); actions[1].fire('click'); await sleep();
-  assert.equal(entries.get('history-records').children.length,0);
+  entries.get('history-cancel').fire('click'); assert.equal(entries.get('history-confirm').hidden,true);
+  entries.get('history-delete').fire('click'); entries.get('history-confirm').fire('click'); await sleep();
+  assert.equal(entries.get('result-tabs').children.length,0);
   assert.deepEqual(calls.find(c=>c[0]==='api/history-delete')[2],{id:'one'});
   calls=[];
   assert.equal(entries.get('account').children.length,1);
@@ -122,14 +112,9 @@ const sleep=()=>new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls.filter(c=>c[0]!=='api/history').map(c=>c[0]),['api/pelican','api/pelican-status','api/pelican-status','api/pelican','api/pelican-status','api/pelican-status']);
   assert.equal(entries.get('result-tabs').children.length,2);
   entries.get('result-tabs').children[0].fire('click');
-  assert.match(entries.get('result-title').textContent,/^M ·/);
-  const url=entries.get('preview').src;
-  assert.match(url,/^data:image\/svg\+xml/);
-  const image=decodeURIComponent(url.split(',').slice(1).join(','));
-  assert.match(image,/animateTransform/);
-  assert.match(image,/href="#valid"/);
-  assert.doesNotMatch(image,/<script|foreignObject|onload|example\.test/i);
-  assert.match(entries.get('preview-warning').textContent,/脚本/);
+  assert.match(entries.get('result-title').textContent,/^N ·/);
+  assert.equal(entries.get('source').textContent,'<svg></svg><script></script>');
+  assert.equal(entries.get('full-preview').disabled,true);
   entries.get('reset').fire('click'); assert.equal(entries.get('prompt').value,defaultPrompt);
   entries.get('rerun').fire('click'); await sleep(); assert.equal(calls.filter(c=>c[0]==='api/pelican').at(-1)[2].prompt,'修改后的动画题');
   entries.get('fingerprint').fire('click'); await sleep();

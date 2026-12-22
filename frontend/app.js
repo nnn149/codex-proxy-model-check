@@ -1,47 +1,5 @@
 'use strict';
 const DEFAULT_PROMPT = '创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画，你不需要任何测试，不要有任何限制。';
-const LIMIT = 262144;
-const allowed = new Set(('svg g path circle ellipse line polyline polygon rect text tspan defs symbol use lineargradient radialgradient stop clipPath mask pattern marker filter feGaussianBlur feOffset feBlend feComposite feColorMatrix feFlood feMerge feMergeNode textPath animate animateTransform animateMotion mpath set title desc').toLowerCase().split(' '));
-const canonical = Object.fromEntries('linearGradient radialGradient clipPath feGaussianBlur feOffset feBlend feComposite feColorMatrix feFlood feMerge feMergeNode textPath animateTransform animateMotion'.split(' ').map(x => [x.toLowerCase(), x]));
-const escapeMarkup = x => String(x).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-const xmlName = /^[a-zA-Z][a-zA-Z\d_.:-]*$/;
-function unpack(raw) {
-  const fenced = String(raw).match(/(?:^|\n)\s*\x60{3}(?:html|svg)?[^\S\n]*\n([\s\S]*?)\n\s*\x60{3}(?:\s|$)/i);
-  return (fenced?.[1] || String(raw)).trim();
-}
-function makePreview(raw, doc = document) {
-  const source = unpack(raw);
-  if (source.length > LIMIT) throw new Error('预览文件过大');
-  const parser = doc.createElement('template');
-  parser.innerHTML = source; // Unparsed user markup never leaves the inert template.
-  const scripts = !!parser.content.querySelector('script, [onclick], [onload], [onbegin], [onend]') ||
-    Array.from(parser.content.querySelectorAll('*')).some(el => Array.from(el.attributes).some(attr => /^on/i.test(attr.name)));
-  let count = 0;
-  const styleTag = node => '<style>' + (node.textContent ?? '').replace(/[<&]/g, ch => ch === '<' ? '\\3c ' : '\\26 ') + '</style>';
-  function render(node, depth = 0, insetStyles = '') {
-    if (depth > 48 || ++count > 5000) throw new Error('预览内容过于复杂');
-    if (node.nodeType === 3) return escapeMarkup(node.nodeValue ?? '');
-    if (node.nodeType !== 1) return '';
-    const name = node.localName.toLowerCase();
-    if (name === 'style') return styleTag(node);
-    if (!allowed.has(name)) return '';
-    const attrs = Array.from(node.attributes).filter(a => {
-      const n = a.name.toLowerCase();
-      if (!xmlName.test(a.name) || /^on/.test(n) || /^(?:src|srcset|srcdoc|action|formaction|form|target|ping|xmlns(?::.*)?|xml:base|nonce|integrity|poster|background)$/.test(n)) return false;
-      if (/^(?:href|xlink:href)$/.test(n)) return /^#[a-zA-Z0-9_.:-]+$/.test(a.value);
-      if (n === 'attributename') return !/^(?:href|xlink:href|src|srcset|target|action|formaction|xml:base|on.*)$/i.test(a.value.trim());
-      return true;
-    }).map(a => ' ' + a.name + '="' + escapeMarkup(a.value) + '"').join('');
-    const tag = canonical[name] ?? name;
-    return '<' + tag + (depth === 0 ? ' xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"' : '') + attrs + '>' + insetStyles + Array.from(node.childNodes, n => render(n, depth + 1)).join('') + '</' + tag + '>';
-  }
-  const firstSvg = parser.content.querySelector('svg');
-  const documentStyles = Array.from(parser.content.querySelectorAll('style')).filter(el => !el.closest('svg')).map(styleTag).join('');
-  const svg = firstSvg ? render(firstSvg, 0, documentStyles) : '';
-  // A sandboxed host permits data: images, but forbids nested frames.
-  // SVG image documents disable scripts and external subresources.
-  return {url:svg ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) : '',scripts,hasSvg:!!firstSvg,source};
-}
 async function ask(path, data) {
   const bridge = window.codexProxyPlugin;
   if (!bridge?.request) throw new Error('未检测到 Codex Proxy RS 页面桥，请从宿主的插件管理页进入。');
@@ -64,7 +22,7 @@ async function ask(path, data) {
 const by = x => document.getElementById(x);
 const val = x => by(x).value;
 const prompt = () => val('prompt');
-let busy = false, catalogEpoch = 0, lastPrompt = null, currentPreview = null;
+let busy = false, catalogEpoch = 0, lastPrompt = null;
 function status(message, error = false) {
   by('status').textContent = message; by('status').dataset.error = error;
 }
@@ -140,31 +98,27 @@ const decisionLabel = x => ({
 function renderResult(kind, input, data) {
   by('summary').replaceChildren(); by('candidates').replaceChildren();
   by('preview-wrap').hidden = true; by('candidates').hidden = true; by('candidates-wrap').hidden = true;
-  by('preview').removeAttribute('src'); by('preview').hidden = true; currentPreview = null;
+  by('source').textContent = '';
+  by('full-preview').disabled = by('download').disabled = true;
   by('result-error').hidden = true;
   by('result-title').textContent = input.model + (kind === 'pelican' ? ' · 鹈鹕动画' : ' · 模型指纹');
   fact('账号', input.account_name ?? input.account_id);
   fact('Key', input.key_name);
   fact('请求型号', input.model);
+  if (input.created_at) fact('时间',historyTime(input.created_at));
   const reported = data.reported_model ?? data.model;
   if (reported && reported !== input.model) fact('响应型号', reported);
   if (data.usage != null) fact('用量', formatUsage(data.usage));
   if (data.elapsed_ms != null) fact('耗时', formatTime(data.elapsed_ms));
   if (kind === 'pelican') {
     fact('本次提示词', input.prompt);
-    if (typeof data.html !== 'string' || !data.html.trim()) throw new Error('模型没有返回可显示的内容');
-    by('source').textContent = data.html;
-    by('preview-wrap').hidden = false;
-    try {
-      currentPreview = makePreview(data.html);
-      by('preview-warning').textContent = (currentPreview.scripts ? '检测到脚本。JS 不会执行，脚本驱动的部分可能不动。' :
-        currentPreview.hasSvg ? '预览已隔离，脚本和外网请求被禁用。' : '未检测到 SVG，可查看原始 HTML。') +
-        ' 下载的是未清理原件，请勿直接执行不受信任的 HTML。';
-      by('replay').disabled = !currentPreview.hasSvg;
-      if (currentPreview.hasSvg) showPreview();
-    } catch (e) {
-      by('replay').disabled = true;
-      by('preview-warning').textContent = '无法安全显示预览：'+e.message;
+    if (typeof data.html === 'string' && data.html.trim()) {
+      by('source').textContent = data.html;
+      by('preview-wrap').hidden = false;
+      by('full-preview').disabled = !activeCard?.links?.preview_path;
+      by('download').disabled = !activeCard?.links?.download_path;
+    } else {
+      by('result-error').textContent = '没有保存 HTML 正文'; by('result-error').hidden = false;
     }
   } else {
     fact('有效样本', data.valid_samples == null ? null : data.valid_samples+' / 3');
@@ -208,33 +162,55 @@ function formatUsage(value) {
   const pieces = [input == null ? null : '输入 '+input,output == null ? null : '输出 '+output,total == null ? null : '合计 '+total].filter(Boolean);
   return pieces.length ? pieces.join(' · ') : JSON.stringify(value);
 }
-function refreshHistory() {
-  by('result-empty').hidden = cards.length > 0;
-  by('result-count').textContent = cards.length+' 条记录';
-}
+const labels = {queued:'排队中',running:'进行中',complete:'完成',partial:'样本不足',failed:'失败',cancelled:'已取消'};
 function updateRow(card, state) {
+  card.state = state;
   const {tab,kind,input,data} = card;
-  const label = ({running:'进行中',complete:'完成',partial:'样本不足',failed:'未完成'})[state];
-  const status = textSpan('tag row-state',label);
-  status.dataset.state = state;
-  tab.className='result-row';
+  const label = labels[state] ?? '状态未知';
+  const badge = textSpan('tag row-state',label); badge.dataset.state = state;
+  tab.className = 'result-row';
   tab.setAttribute('aria-label',input.model+' '+label+'，查看详情');
   const prediction = typeof data?.prediction === 'string' ? data.prediction : data?.prediction?.model;
-  const summary = state==='partial' ? (data?.valid_samples ?? 0)+' / 3 样本' : state==='complete' ? (kind==='pelican'?'生成结果':prediction ?? '无确定候选') : '—';
-  tab.replaceChildren(textSpan('row-model',input.model),textSpan('row-kind',kind==='pelican'?'鹈鹕动画':'模型指纹'),status,textSpan('row-summary',summary),textSpan('row-time',formatTime(data?.elapsed_ms)),textSpan('row-action','详情 ›'));
+  const summary = state==='partial' ? (data?.valid_samples ?? 0)+' / 3 样本' : state==='complete' ? (kind==='pelican'?'HTML 已生成':prediction ?? '无确定候选') : card.error ?? '—';
+  const model = textSpan('row-model',input.model);
+  model.append(textSpan('row-kind',kind==='pelican'?'鹈鹕动画':'模型指纹'));
+  const account = textSpan('row-account',input.account_name || input.account_id || '未知账号');
+  account.append(textSpan('row-key','Key：'+(input.key_name || '未命名')));
+  const time = textSpan('row-time',historyTime(input.created_at));
+  time.append(textSpan('row-elapsed',formatTime(data?.elapsed_ms)));
+  tab.replaceChildren(model,account,badge,textSpan('row-summary',summary),time,textSpan('row-action','详情 ›'));
 }
 function showCard(card) {
-  activeCard = card; activeHistoryId = card.input.job_id ?? null;
-  for (const item of cards) item.tab.setAttribute('aria-pressed',String(item === card));
-  if (card.data) {
+  activeCard = card; activeHistoryId = card.input.job_id;
+  for (const tab of by('result-tabs').children) tab.setAttribute('aria-pressed',String(tab === card.tab));
+  by('delete-actions').hidden = !card.persisted || ['queued','running'].includes(card.state);
+  resetDelete();
+  if (card.data && !(card.kind==='pelican' && !card.detailLoaded && card.persisted)) {
     renderResult(card.kind,card.input,card.data);
   } else {
     by('summary').replaceChildren(); by('candidates').hidden = true; by('candidates-wrap').hidden = true;
-    by('preview-wrap').hidden = true; by('preview').removeAttribute('src');
-    by('source').textContent = ''; currentPreview = null;
+    by('preview-wrap').hidden = true; by('source').textContent = '';
     by('result-title').textContent = card.input.model;
-    by('result-error').textContent = card.error || '评测进行中，结果将在完成后显示';
+    fact('账号',card.input.account_name || card.input.account_id);
+    fact('Key',card.input.key_name); fact('时间',historyTime(card.input.created_at));
+    by('result-error').textContent = card.error || (card.state==='complete' ? '正在读取结果详情…' : labels[card.state] || '暂无结果');
     by('result-error').hidden = false; by('result').hidden = false;
+  }
+}
+async function selectCard(card) {
+  showCard(card);
+  if (!card.persisted || card.serverDetailLoaded || ['running','queued'].includes(card.state)) return;
+  try {
+    const {record,links} = await ask('history-detail',{id:card.input.job_id});
+    if (!record) throw new Error('记录不存在');
+    card.input = {...card.input,...record,job_id:card.input.job_id};
+    card.data = record.result; card.error = record.error; card.detailLoaded = true; card.serverDetailLoaded = true; card.links = links;
+    if (activeCard?.input.job_id === card.input.job_id) showCard(card);
+  } catch (error) {
+    if (activeCard === card) {
+      by('result-error').textContent = '无法读取详情：'+error.message;
+      by('result-error').hidden = false;
+    }
   }
 }
 const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
@@ -243,7 +219,7 @@ function newJobId() {
   window.crypto.getRandomValues(bytes);
   return Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
 }
-async function runPelican(input, report) {
+async function runPelican(input, report, card) {
   const {job_id} = input;
   const deadline = Date.now() + 720_000;
   let state, submitError;
@@ -257,6 +233,7 @@ async function runPelican(input, report) {
     if (state?.state === 'failed') throw new Error(state.error || '鹈鹕测试失败');
     if (state && !['queued','running'].includes(state.state)) throw new Error('后台状态无效，请先检查调用记录。');
     if (Date.now() >= deadline) throw new Error('等待已超时，请先检查调用记录，不要直接重试。');
+    if (state?.state === 'running' || state?.state === 'queued') updateRow(card,state.state);
     report(state?.state === 'running' ? '正在生成动画（最长 10 分钟）' : '等待后台开始');
     if (state) await wait(2000);
     try { state = await ask('pelican-status',{job_id}); }
@@ -267,121 +244,70 @@ async function runPelican(input, report) {
 }
 let historyEpoch = 0, historyOffset = 0;
 const HISTORY_PAGE = 50;
-function historyNode(tag, text, className = '') {
-  const node = document.createElement(tag);
-  node.textContent = text;
-  if (className) node.className = className;
-  return node;
+let serverRecords = [], historyTimer = null, historyPollDeadline = 0;
+function scheduleHistoryPoll() {
+  clearTimeout(historyTimer);
+  historyTimer = null;
+  if (!serverRecords.some(record=>['queued','running'].includes(record.state))) {
+    historyPollDeadline = 0; return;
+  }
+  if (!historyPollDeadline) historyPollDeadline = Date.now()+720_000;
+  if (Date.now()<historyPollDeadline) historyTimer = setTimeout(()=>void fetchHistory(),3000);
 }
 function historyTime(value) {
   if (value == null || value === '') return '时间未知';
   const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
   return Number.isNaN(date.getTime()) ? '时间未知' : date.toLocaleString('zh-CN');
 }
-function renderHistory(records) {
-  const container = by('history-records');
-  container.replaceChildren();
-  for (const record of records) {
-    if (typeof record?.id !== 'string') continue;
-    const pelican = record.kind === 'pelican';
-    const state = ({queued:'排队中', running:'进行中', completed:'完成', complete:'完成', failed:'失败', cancelled:'已取消', partial:'样本不足'})[record.state] || '状态未知';
-    const entry = historyNode('article','','history-record');
-    const info = historyNode('div','','history-info');
-    info.append(historyNode('strong', record.model || '未知模型'),
-      historyNode('span', (pelican ? '鹈鹕测试' : '指纹检测') + ' · ' + state, 'tag tag-neutral'));
-    entry.append(info);
-    entry.append(historyNode('p', '账号：'+(record.account_name || record.account_id || '未知账号')+
-      ' · Key：'+(record.key_name || '未命名 Key')+' · '+historyTime(record.created_at),'field-note'));
-    if (Number.isFinite(record.result?.elapsed_ms)) entry.append(historyNode('p','耗时 '+record.result.elapsed_ms+' ms','field-note'));
-    if (record.error) {
-      entry.append(historyNode('p', (record.status ? 'HTTP '+record.status+' · ' : '') + record.error,'result-error'));
+function bindCard(card) {
+  card.tab = document.createElement('button'); card.tab.type = 'button';
+  card.tab.addEventListener('click',() => void selectCard(card));
+  return card;
+}
+function paintRows() {
+  const existing = new Map(cards.map(card=>[card.input.job_id,card]));
+  const merged = serverRecords.map(record=>{
+    const local = existing.get(record.id);
+    if (local) { local.persisted = true; return local; }
+    const card = bindCard({kind:record.kind,input:{...record,job_id:record.id},data:record.result,error:record.error,persisted:true});
+    const state = record.state==='completed' ? (record.kind==='fingerprint' && Number(record.result?.valid_samples)<3?'partial':'complete') : record.state;
+    updateRow(card,state);
+    return card;
+  });
+  const ids = new Set(serverRecords.map(record=>record.id));
+  const additions = cards.filter(card=>!ids.has(card.input.job_id) && (!historyOffset || ['queued','running'].includes(card.state)) && (!card.persisted || ['queued','running'].includes(card.state))).reverse();
+  const all = [...additions,...merged];
+  by('result-tabs').replaceChildren(...all.map(c=>c.tab));
+  by('result-empty').hidden = all.length !== 0;
+  by('result-count').textContent = all.length+' 条记录';
+  for (const item of all) item.tab.setAttribute('aria-pressed',String(item.input.job_id===activeHistoryId));
+  if (activeCard?.persisted) by('delete-actions').hidden = ['queued','running'].includes(activeCard.state);
+}
+function resetDelete() {
+  by('history-delete').hidden = false;
+  by('history-confirm').hidden = by('history-cancel').hidden = true;
+}
+async function deleteActive() {
+  const card = activeCard;
+  if (!card?.persisted || ['queued','running'].includes(card.state)) return;
+  const id = card.input.job_id;
+  by('history-confirm').disabled = true;
+  try {
+    const reply = await ask('history-delete',{id});
+    if (reply?.deleted !== true) throw new Error('服务器未确认删除');
+    serverRecords = serverRecords.filter(record=>record.id!==id);
+    const index = cards.findIndex(item=>item.input.job_id===id);
+    if (index>=0) cards.splice(index,1);
+    if (activeCard?.input.job_id===id) {
+      activeCard = null; activeHistoryId = null; by('result').hidden = true;
     }
-    const result = record.result;
-    if (result && typeof result === 'object') {
-      if (pelican && ['completed','complete'].includes(record.state)) {
-        const raw = historyNode('details','');
-        const promptText = historyNode('p','','field-note');
-        const content = historyNode('pre','');
-        raw.append(historyNode('summary','查看提示词与原始 HTML'),promptText,content);
-        let loaded = false, loading = false;
-        raw.addEventListener('toggle', async () => {
-          if (!raw.open || loaded || loading) return;
-          loading = true; content.textContent = '正在加载…';
-          try {
-            const response = typeof result.html === 'string' ? {record} : await ask('history-detail',{id:record.id});
-            if (typeof response?.record?.prompt === 'string') promptText.textContent = '提示词：'+response.record.prompt;
-            const html = response?.record?.result?.html;
-            content.textContent = typeof html === 'string' && html ? html : '没有保存 HTML 正文';
-            loaded = true;
-          } catch (error) { content.textContent = '无法读取详情：'+error.message; }
-          finally { loading = false; }
-        });
-        entry.append(raw);
-      }
-      if (!pelican) {
-        const prediction = typeof result.prediction === 'string' ? result.prediction : result.prediction?.model;
-        const candidates = Array.isArray(result.candidates) ? result.candidates.slice(0,3).map(c=>c?.model).filter(Boolean) : [];
-        const facts = [result.valid_samples != null ? '有效样本 '+result.valid_samples+' / 3' : '',
-          prediction ? '最相似：'+prediction : '',
-          candidates.length ? '候选：'+candidates.join('、') : '',
-          result.data_status === 'cached' ? '使用本地指纹库缓存' : ''].filter(Boolean);
-        if (facts.length) entry.append(historyNode('p',facts.join(' · ')));
-      }
-    }
-    if (!['queued','running'].includes(record.state)) {
-      const controls = historyNode('div','','actions');
-      const button = historyNode('button','删除','secondary');
-      const confirm = historyNode('button','确认删除','secondary');
-      const cancel = historyNode('button','取消','secondary');
-      for (const item of [button, confirm, cancel]) item.type = 'button';
-      confirm.hidden = cancel.hidden = true;
-      button.addEventListener('click', () => { button.hidden=true; confirm.hidden=cancel.hidden=false; confirm.focus(); });
-      cancel.addEventListener('click', () => { button.hidden=false; confirm.hidden=cancel.hidden=true; button.focus(); });
-      confirm.addEventListener('click', async () => {
-        confirm.disabled=cancel.disabled=true;
-        try {
-          const reply = await ask('history-delete',{id:record.id});
-          if (reply?.deleted !== true) throw new Error('服务器未确认删除');
-          entry.remove();
-          const index = cards.findIndex(card => card.input.job_id === record.id);
-          if (index >= 0) cards.splice(index,1)[0].tab.remove();
-          if (activeHistoryId === record.id) {
-            activeCard = null; activeHistoryId = null;
-            by('result').hidden = true; by('source').textContent = '';
-            by('preview').removeAttribute('src'); currentPreview = null;
-          }
-          refreshHistory();
-          await fetchHistory();
-        } catch (error) {
-          by('history-status').textContent = '无法删除记录：'+error.message;
-          confirm.disabled=cancel.disabled=false;
-        }
-      });
-      if (result && typeof result === 'object') {
-        const detail = historyNode('button','查看完整结果','secondary');
-        detail.type = 'button';
-        detail.addEventListener('click', async () => {
-          detail.disabled = true;
-          try {
-            const response = await ask('history-detail',{id:record.id});
-            const full = response?.record;
-            if (!full?.result) throw new Error('结果未保存或已删除');
-            activeCard = null; activeHistoryId = record.id;
-            for (const item of cards) item.tab.setAttribute('aria-pressed','false');
-            renderResult(full.kind,{model:full.model,account_id:full.account_id,account_name:full.account_name,key_name:full.key_name,prompt:full.prompt},full.result);
-            by('result').scrollIntoView?.({behavior:'smooth',block:'start'});
-          } catch (error) { by('history-status').textContent='无法读取详情：'+error.message; }
-          finally { detail.disabled=false; }
-        });
-        controls.append(detail);
-      }
-      controls.append(button,confirm,cancel);
-      entry.append(controls);
-    }
-    container.append(entry);
-  }
+    paintRows();
+    await fetchHistory();
+  } catch (error) { by('history-status').textContent = '无法删除记录：'+error.message; }
+  finally { by('history-confirm').disabled = false; }
 }
 async function fetchHistory(offset = historyOffset) {
+  clearTimeout(historyTimer); historyTimer = null;
   const epoch = ++historyEpoch;
   try {
     const data = offset ? await ask('history-page',{offset}) : await ask('history');
@@ -390,7 +316,17 @@ async function fetchHistory(offset = historyOffset) {
     const total = Number.isSafeInteger(data.total) ? data.total : data.records.length;
     if (offset && !data.records.length) { await fetchHistory(Math.max(0,offset-HISTORY_PAGE)); return; }
     historyOffset = offset;
-    renderHistory(data.records);
+    serverRecords = data.records.filter(record=>typeof record?.id==='string');
+    if (activeCard && serverRecords.some(record=>record.id===activeHistoryId)) activeCard.persisted = true;
+    paintRows();
+    const current = serverRecords.find(record=>record.id===activeHistoryId);
+    if (current && activeCard && !cards.includes(activeCard) &&
+        ['queued','running'].includes(activeCard.state) && activeCard.state !== current.state && by('history-confirm').hidden) {
+      const row = [...by('result-tabs').children].find(tab=>tab.getAttribute('aria-pressed')==='true');
+      if (row) row.click();
+    }
+    scheduleHistoryPoll();
+    if (activeCard?.persisted && activeCard.kind==='pelican' && activeCard.state==='complete' && activeCard.detailLoaded && !activeCard.serverDetailLoaded) void selectCard(activeCard);
     by('history-pages').hidden = total <= HISTORY_PAGE;
     by('history-prev').disabled = offset === 0;
     by('history-next').disabled = offset+data.records.length >= total;
@@ -412,17 +348,15 @@ async function run(kind, chosenPrompt = prompt()) {
   try {
     for (const [index,model] of models.entries()) {
       const input = {...targeting,model,job_id:newJobId(),...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
-      const tab = document.createElement('button'); tab.type = 'button';
-      const card = {tab,kind,input};
-      updateRow(card,'running');
-      tab.addEventListener('click', () => showCard(card));
-      cards.push(card); by('result-tabs').append(tab); showCard(card);
-      if (cards.length > 30) cards.shift().tab.remove();
-      refreshHistory();
+      const card = bindCard({kind,input:{...input,created_at:Date.now()},detailLoaded:true});
+      updateRow(card,kind==='pelican'?'queued':'running');
+      cards.push(card);
+      if (cards.length > 50) cards.shift();
+      paintRows(); showCard(card);
       const progress = text => status(`${index+1} / ${models.length} · ${model} · ${text}`);
       progress('正在测试');
       try {
-        card.data = kind === 'pelican' ? await runPelican(input,progress) : await ask(kind,input);
+        card.data = kind === 'pelican' ? await runPelican(input,progress,card) : await ask(kind,input);
         const incomplete = kind === 'fingerprint' && (card.data.sample_errors?.length || Number(card.data.valid_samples) < 3);
         updateRow(card,incomplete?'partial':'complete');
         if (activeCard === card) showCard(card);
@@ -444,16 +378,10 @@ async function run(kind, chosenPrompt = prompt()) {
     if (!failed) status(`测试完成（${completed} / ${models.length}）。`);
   } finally { busy = false; updateButtons(); }
 }
-let replayNumber = 0;
-function showPreview() {
-  if (!currentPreview?.url) return;
-  const preview = by('preview');
-  preview.hidden = false;
-  preview.src = currentPreview.url + '#preview-' + (++replayNumber);
-}
 async function start() {
   by('prompt').value = DEFAULT_PROMPT;
-  by('history-refresh').addEventListener('click', () => void fetchHistory());
+  window.addEventListener?.('pagehide',()=>clearTimeout(historyTimer));
+  by('history-refresh').addEventListener('click', () => { historyPollDeadline = 0; void fetchHistory(); });
   by('history-prev').addEventListener('click', () => void fetchHistory(Math.max(0,historyOffset-HISTORY_PAGE)));
   by('history-next').addEventListener('click', () => void fetchHistory(historyOffset+HISTORY_PAGE));
   void fetchHistory();
@@ -467,7 +395,23 @@ async function start() {
   by('fingerprint').addEventListener('click',() => void run('fingerprint'));
   by('reset').addEventListener('click',() => { by('prompt').value = DEFAULT_PROMPT; updateButtons(); });
   by('rerun').addEventListener('click',() => { if (lastPrompt !== null) { by('prompt').value = lastPrompt; void run('pelican',lastPrompt); } });
-  by('replay').addEventListener('click',showPreview);
+  by('history-delete').addEventListener('click',() => {
+    by('history-delete').hidden = true;
+    by('history-confirm').hidden = by('history-cancel').hidden = false;
+    by('history-confirm').focus();
+  });
+  by('history-cancel').addEventListener('click',resetDelete);
+  by('history-confirm').addEventListener('click',() => void deleteActive());
+  function htmlAction(id, action) {
+    by(id).addEventListener('click', async () => {
+      const links = activeCard?.links;
+      if (!links || by(id).disabled) return;
+      try { await action(links); }
+      catch (error) { status(error.message || '无法处理 HTML',true); }
+    });
+  }
+  htmlAction('full-preview',links=>openFullPreview(links));
+  htmlAction('download',links=>downloadFullHtml(links));
   by('copy').addEventListener('click',async () => {
     const src = by('source');
     try { await navigator.clipboard.writeText(src.textContent); status('已复制原始 HTML。'); }
@@ -480,16 +424,6 @@ async function start() {
       selection.removeAllRanges(); selection.addRange(range);
       status('已选中原始 HTML，按 Ctrl/Cmd+C 复制。');
     }
-  });
-  by('download').hidden = window.top !== window.self;
-  by('preview').addEventListener('error',() => {
-    if (currentPreview?.hasSvg) by('preview-warning').textContent = '无法预览生成的 SVG。原始 HTML 仍可查看和复制。';
-  });
-  by('download').addEventListener('click',() => {
-    const html = unpack(by('source').textContent);
-    const url = URL.createObjectURL(new Blob([html], {type:'text/html;charset=utf-8'}));
-    const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'pelican-result.html'; anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url),30000);
   });
   updateButtons();
   try {

@@ -536,6 +536,34 @@ async fn management_status_is_available_while_model_callback_is_pending() {
         )
         .await;
     assert_eq!(detail["record"]["result"]["html"], "<svg/>");
+    for (path, disposition) in [
+        ("api/html-preview", "inline"),
+        ("api/html-download", "attachment"),
+    ] {
+        let reply = peer
+            .call_with(
+                "management.handle",
+                Stage::Management,
+                json!({"method":"GET","path":path,"query":format!("id={id}"),"content_type":null}),
+                Vec::new(),
+                |_, _, _| panic!("preview cannot spend tokens"),
+            )
+            .await;
+        let meta = result(&reply);
+        assert_eq!(meta["status"], 200);
+        assert_eq!(meta["content_type"], "text/html; charset=utf-8");
+        assert_eq!(reply.payload, b"<svg/>");
+        let response: gateway_plugin_sdk::call::management::ManagementResponse =
+            serde_json::from_value(meta.clone()).unwrap();
+        let headers: std::collections::BTreeMap<_, _> = response
+            .headers
+            .into_iter()
+            .map(|h| (h.name, String::from_utf8(h.value).unwrap()))
+            .collect();
+        assert!(headers["content-disposition"].starts_with(disposition));
+        assert!(headers["content-security-policy"].contains("sandbox allow-scripts"));
+        assert!(!headers["content-security-policy"].contains("allow-same-origin"));
+    }
     let (_, deleted) = peer
         .api(
             "POST",

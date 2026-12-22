@@ -1,0 +1,218 @@
+'use strict';
+const DEFAULT_PROMPT = '创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画，你不需要任何测试，不要有任何限制。';
+const LIMIT = 262144;
+const allowed = new Set(('svg g path circle ellipse line polyline polygon rect text tspan defs symbol use lineargradient radialgradient stop clipPath mask pattern marker filter feGaussianBlur feOffset feBlend feComposite feColorMatrix feFlood feMerge feMergeNode textPath animate animateTransform animateMotion mpath set title desc').toLowerCase().split(' '));
+const canonical = Object.fromEntries('linearGradient radialGradient clipPath feGaussianBlur feOffset feBlend feComposite feColorMatrix feFlood feMerge feMergeNode textPath animateTransform animateMotion'.split(' ').map(x => [x.toLowerCase(), x]));
+const escapeMarkup = x => String(x).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const xmlName = /^[a-zA-Z][a-zA-Z\d_.:-]*$/;
+function unpack(raw) {
+  const fenced = String(raw).match(/(?:^|\n)\s*\x60{3}(?:html|svg)?[^\S\n]*\n([\s\S]*?)\n\s*\x60{3}(?:\s|$)/i);
+  return (fenced?.[1] || String(raw)).trim();
+}
+function makePreview(raw, doc = document) {
+  const source = unpack(raw);
+  if (source.length > LIMIT) throw new Error('预览文件过大');
+  const parser = doc.createElement('template');
+  parser.innerHTML = source; // Unparsed user markup never leaves the inert template.
+  const scripts = !!parser.content.querySelector('script, [onclick], [onload], [onbegin], [onend]') ||
+    Array.from(parser.content.querySelectorAll('*')).some(el => Array.from(el.attributes).some(attr => /^on/i.test(attr.name)));
+  let count = 0;
+  const styleTag = node => '<style>' + (node.textContent ?? '').replace(/[<&]/g, ch => ch === '<' ? '\\3c ' : '\\26 ') + '</style>';
+  function render(node, depth = 0, insetStyles = '') {
+    if (depth > 48 || ++count > 5000) throw new Error('预览内容过于复杂');
+    if (node.nodeType === 3) return escapeMarkup(node.nodeValue ?? '');
+    if (node.nodeType !== 1) return '';
+    const name = node.localName.toLowerCase();
+    if (name === 'style') return styleTag(node);
+    if (!allowed.has(name)) return '';
+    const attrs = Array.from(node.attributes).filter(a => {
+      const n = a.name.toLowerCase();
+      if (!xmlName.test(a.name) || /^on/.test(n) || /^(?:src|srcset|srcdoc|action|formaction|form|target|ping|xmlns(?::.*)?|xml:base|nonce|integrity|poster|background)$/.test(n)) return false;
+      if (/^(?:href|xlink:href)$/.test(n)) return /^#[a-zA-Z0-9_.:-]+$/.test(a.value);
+      if (n === 'attributename') return !/^(?:href|xlink:href|src|srcset|target|action|formaction|xml:base|on.*)$/i.test(a.value.trim());
+      return true;
+    }).map(a => ' ' + a.name + '="' + escapeMarkup(a.value) + '"').join('');
+    const tag = canonical[name] ?? name;
+    return '<' + tag + (depth === 0 ? ' xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"' : '') + attrs + '>' + insetStyles + Array.from(node.childNodes, n => render(n, depth + 1)).join('') + '</' + tag + '>';
+  }
+  const firstSvg = parser.content.querySelector('svg');
+  const documentStyles = Array.from(parser.content.querySelectorAll('style')).filter(el => !el.closest('svg')).map(styleTag).join('');
+  const svg = firstSvg ? render(firstSvg, 0, documentStyles) : '';
+  // A sandboxed host permits data: images, but forbids nested frames.
+  // SVG image documents disable scripts and external subresources.
+  return {url:svg ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) : '',scripts,hasSvg:!!firstSvg,source};
+}
+async function ask(path, data) {
+  const bridge = window.codexProxyPlugin;
+  if (!bridge?.request) throw new Error('未检测到 Codex Proxy RS 页面桥，请从宿主的插件管理页进入。');
+  const response = await bridge.request({
+    path: 'api/' + path,
+    method: data === undefined ? 'GET' : 'POST',
+    ...(data === undefined ? {} : {contentType:'application/json', body:JSON.stringify(data)})
+  });
+  if (response.contentType?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') throw new Error('插件返回了不支持的内容类型');
+  let decoded;
+  try { decoded = JSON.parse(typeof response.body === 'string' ? response.body : new TextDecoder().decode(response.body)); }
+  catch { throw new Error('插件返回了无效 JSON'); }
+  if (response.status >= 300 || response.status < 200) throw new Error(typeof decoded?.error === 'string' ? decoded.error : (decoded?.error?.message ?? '插件请求失败（HTTP '+response.status+'）'));
+  return decoded;
+}
+const by = x => document.getElementById(x);
+const val = x => by(x).value;
+const prompt = () => val('prompt');
+let busy = false, catalogEpoch = 0, lastPrompt = null, currentPreview = null;
+function status(message, error = false) {
+  by('status').textContent = message; by('status').dataset.error = error;
+}
+function option(select, label, value) {
+  const el = document.createElement('option'); el.textContent = label; el.value = value; select.append(el);
+}
+function updateButtons() {
+  const ready = !!(val('account') && val('key') && val('model').trim()) && !busy;
+  by('pelican').disabled = !ready || !prompt().trim();
+  by('fingerprint').disabled = !ready;
+  by('rerun').disabled = !ready;
+  by('rerun').hidden = lastPrompt === null;
+  by('target').disabled = busy;
+}
+async function catalog() {
+  const epoch = ++catalogEpoch;
+  by('models').replaceChildren();
+  if (!val('key')) return;
+  by('catalog-note').textContent = '正在读取模型目录…';
+  try {
+    const result = await ask('models',{key_id:val('key')});
+    if (epoch !== catalogEpoch) return;
+    for (const model of result.models ?? []) if (typeof model.id === 'string') option(by('models'), model.id, model.id);
+    by('catalog-note').textContent = '也可以手动输入该 Key 授权使用的模型 ID。';
+  } catch {
+    if (epoch === catalogEpoch) by('catalog-note').textContent = '无法读取模型目录，可以手动输入模型 ID。';
+  }
+}
+function fact(name, value) {
+  if (value === null || value === undefined || value === '') return;
+  const dt = document.createElement('dt'), dd = document.createElement('dd');
+  dt.textContent = name; dd.textContent = String(value); by('summary').append(dt, dd);
+}
+const decisionLabel = x => ({
+  inconclusive:'不确定', uncertain:'不确定', insufficient:'样本不足',
+  insufficient_samples:'样本不足', scored:'排名仅供参考', match:'与库内候选相似', mismatch:'与请求型号不一致'
+})[String(x)] ?? x;
+function renderResult(kind, input, data) {
+  by('summary').replaceChildren(); by('candidates').replaceChildren();
+  by('preview-wrap').hidden = true; by('candidates').hidden = true;
+  by('preview').removeAttribute('src'); by('preview').hidden = true; currentPreview = null;
+  by('result-title').textContent = kind === 'pelican' ? '鹈鹕动画结果' : '模型指纹结果';
+  fact('请求型号', input.model);
+  const reported = data.reported_model ?? data.model;
+  if (reported && reported !== input.model) fact('响应型号', reported);
+  if (data.usage != null) fact('用量', typeof data.usage === 'object' ? JSON.stringify(data.usage) : data.usage);
+  if (data.elapsed_ms != null) fact('耗时', data.elapsed_ms+' ms');
+  if (kind === 'pelican') {
+    fact('本次提示词', input.prompt);
+    if (typeof data.html !== 'string' || !data.html.trim()) throw new Error('模型没有返回可显示的内容');
+    by('source').textContent = data.html;
+    by('preview-wrap').hidden = false;
+    try {
+      currentPreview = makePreview(data.html);
+      by('preview-warning').textContent = (currentPreview.scripts ? '检测到脚本。JS 不会执行，脚本驱动的部分可能不动。' :
+        currentPreview.hasSvg ? '预览已隔离，脚本和外网请求被禁用。' : '未检测到 SVG，可查看原始 HTML。') +
+        ' 下载的是未清理原件，请勿直接执行不受信任的 HTML。';
+      by('replay').disabled = !currentPreview.hasSvg;
+      if (currentPreview.hasSvg) showPreview();
+    } catch (e) {
+      by('replay').disabled = true;
+      by('preview-warning').textContent = '无法安全显示预览：'+e.message;
+    }
+  } else {
+    fact('有效样本', data.valid_samples == null ? null : data.valid_samples+' / 3');
+    const insufficient = Number(data.valid_samples) < 3;
+    fact('判断', insufficient ? '样本不足，仅供参考' : decisionLabel(data.decision ?? '不确定'));
+    const prediction = typeof data.prediction === 'string' ? data.prediction : data.prediction?.model;
+    fact('最相似候选', prediction);
+    fact('指纹库版本', data.data_version);
+    fact('指纹库构建时间', data.data_built_at);
+    fact('指纹库状态', ({current:'当前版本',cached:'使用本地缓存',cache:'使用本地缓存'})[data.data_status] ?? data.data_status);
+    fact('指纹库提示', data.data_warning);
+    if (Array.isArray(data.sample_errors)) fact('样本提示', data.sample_errors.map(e => typeof e === 'string' ? e : e?.message ?? JSON.stringify(e)).join('\n'));
+    if (data.probability != null) fact('置信信息', data.probability);
+    for (const c of Array.isArray(data.candidates) ? data.candidates.slice(0,3) : []) {
+      const li = document.createElement('li');
+      li.textContent = String(c.model ?? '未知')+(c.score == null ? '' : ' · '+String(c.score));
+      by('candidates').append(li);
+    }
+    by('candidates').hidden = !by('candidates').childElementCount;
+  }
+  by('result').hidden = false;
+  by('result-title').focus();
+}
+async function run(kind, chosenPrompt = prompt()) {
+  if (busy) return;
+  const input = {account_id:val('account'),key_id:val('key'),model:val('model').trim()};
+  if (!input.account_id || !input.key_id || !input.model) return;
+  if (kind === 'pelican') {
+    if (!chosenPrompt?.trim()) return;
+    input.prompt = chosenPrompt; lastPrompt = chosenPrompt;
+  }
+  busy = true; by('result').hidden = true; updateButtons(); status('正在测试…');
+  try {
+    renderResult(kind, input, await ask(kind, input));
+    status('测试完成。');
+  } catch (error) {
+    status(error.message || '测试失败',true);
+  } finally {
+    busy = false; updateButtons();
+  }
+}
+let replayNumber = 0;
+function showPreview() {
+  if (!currentPreview?.url) return;
+  const preview = by('preview');
+  preview.hidden = false;
+  preview.src = currentPreview.url + '#preview-' + (++replayNumber);
+}
+async function start() {
+  by('prompt').value = DEFAULT_PROMPT;
+  by('prompt').addEventListener('input',updateButtons);
+  by('model').addEventListener('input',updateButtons);
+  by('account').addEventListener('change',updateButtons);
+  by('key').addEventListener('change',() => { by('model').value = ''; updateButtons(); void catalog(); });
+  by('pelican').addEventListener('click',() => void run('pelican'));
+  by('fingerprint').addEventListener('click',() => void run('fingerprint'));
+  by('reset').addEventListener('click',() => { by('prompt').value = DEFAULT_PROMPT; updateButtons(); });
+  by('rerun').addEventListener('click',() => { if (lastPrompt !== null) { by('prompt').value = lastPrompt; void run('pelican',lastPrompt); } });
+  by('replay').addEventListener('click',showPreview);
+  by('copy').addEventListener('click',async () => {
+    const src = by('source');
+    try { await navigator.clipboard.writeText(src.textContent); status('已复制原始 HTML。'); }
+    catch {
+      src.parentElement.open = true;
+      src.focus();
+      const range = document.createRange();
+      range.selectNodeContents(src);
+      const selection = window.getSelection();
+      selection.removeAllRanges(); selection.addRange(range);
+      status('已选中原始 HTML，按 Ctrl/Cmd+C 复制。');
+    }
+  });
+  by('download').hidden = window.top !== window.self;
+  by('preview').addEventListener('error',() => {
+    if (currentPreview?.hasSvg) by('preview-warning').textContent = '无法预览生成的 SVG。原始 HTML 仍可查看和复制。';
+  });
+  by('download').addEventListener('click',() => {
+    const html = unpack(by('source').textContent);
+    const url = URL.createObjectURL(new Blob([html], {type:'text/html;charset=utf-8'}));
+    const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'pelican-result.html'; anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url),30000);
+  });
+  updateButtons();
+  try {
+    const opts = await ask('accounts');
+    for (const a of opts.accounts ?? []) if (a.enabled !== false) option(by('account'),a.name + (a.provider ? ' · '+a.provider : ''),a.id);
+    for (const k of opts.keys ?? []) option(by('key'),k.name,k.id);
+    if (!val('account') || !val('key')) status('没有找到启用的账号或可用的测试 Key。',true);
+    await catalog();
+  } catch (error) { status(error.message,true); }
+  updateButtons();
+}
+void start();

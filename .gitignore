@@ -1,0 +1,6 @@
+/dist/
+/backend/target/
+.env
+.env.*
+*.pem
+*.key

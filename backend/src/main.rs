@@ -1,0 +1,243 @@
+mod fingerprint;
+mod gateway;
+#[cfg(test)]
+mod rpc_test;
+
+use gateway_plugin_sdk::{
+    ErrorCode, Manifest, PluginFault,
+    call::management::{
+        ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
+        ManagementResponse, ManagementRoute,
+    },
+    client::{PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use tokio::sync::Semaphore;
+
+const MANIFEST: &[u8] = include_bytes!("../../plugin.json");
+const PLUGIN_ID: &str = "nnn149.model-check";
+const JSON: &str = "application/json";
+
+struct App {
+    bank: Arc<fingerprint::Bank>,
+    runs: Semaphore,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyInput {
+    key_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunInput {
+    key_id: String,
+    account_id: String,
+    model: String,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+type ApiResult<T> = Result<T, (u16, String)>;
+
+fn api_error(status: u16, message: impl Into<String>) -> (u16, String) {
+    (status, message.into())
+}
+
+fn decode<T: DeserializeOwned>(call: &TypedCall<ManagementRequest>) -> ApiResult<T> {
+    if call.payload.len() > 32_000 {
+        return Err(api_error(413, "请求内容太长"));
+    }
+    serde_json::from_slice(&call.payload).map_err(|_| api_error(400, "无效的 JSON 请求"))
+}
+
+fn identifier(value: &str) -> ApiResult<()> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.trim() != value
+        || value.chars().any(char::is_control)
+    {
+        return Err(api_error(400, "账号、Key 或模型标识无效"));
+    }
+    Ok(())
+}
+
+fn registration() -> ManagementRegistration {
+    ManagementRegistration {
+        routes: [
+            ("GET", "accounts"),
+            ("POST", "models"),
+            ("POST", "pelican"),
+            ("POST", "fingerprint"),
+        ]
+        .into_iter()
+        .map(|(method, path)| ManagementRoute {
+            method: method.into(),
+            path: format!("api/{path}"),
+            request_content_types: if method == "POST" {
+                vec![JSON.into()]
+            } else {
+                Vec::new()
+            },
+            response_content_types: vec![JSON.into()],
+        })
+        .collect(),
+        resources: ["web/index.html", "web/app.js", "web/app.css"]
+            .into_iter()
+            .map(|path| ManagementResource {
+                path: path.into(),
+                public: false,
+            })
+            .collect(),
+        pages: vec![ManagementPage {
+            id: "model-check".into(),
+            title: "模型评测".into(),
+            description: Some("鹈鹕动画与模型指纹".into()),
+            entry: "web/index.html".into(),
+            icon: None,
+        }],
+        callbacks: Vec::new(),
+    }
+}
+
+async fn handle(
+    app: Arc<App>,
+    call: TypedCall<ManagementRequest>,
+) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+    let (status, body) = match route(&app, &call).await {
+        Ok(value) => (200, value),
+        Err((status, message)) => (status, json!({"error": message})),
+    };
+    let payload = serde_json::to_vec(&body)
+        .map_err(|_| PluginFault::new(ErrorCode::Fault, "响应编码失败"))?;
+    Ok(TypedReply::new(ManagementResponse {
+        headers: Vec::new(),
+        status,
+        content_type: JSON.into(),
+    })
+    .with_payload(payload))
+}
+
+async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> ApiResult<Value> {
+    if !call.request.query.is_empty() {
+        return Err(api_error(400, "此接口不接受查询参数"));
+    }
+    match (call.request.method.as_str(), call.request.path.as_str()) {
+        ("GET", "api/accounts") => gateway::directory(&call.host).await,
+        ("POST", "api/models") => {
+            let body: KeyInput = decode(call)?;
+            identifier(&body.key_id)?;
+            gateway::models(&call.host, body.key_id).await
+        }
+        ("POST", "api/pelican") | ("POST", "api/fingerprint") => {
+            let body: RunInput = decode(call)?;
+            identifier(&body.key_id)?;
+            identifier(&body.account_id)?;
+            identifier(&body.model)?;
+            let _slot = app
+                .runs
+                .try_acquire()
+                .map_err(|_| api_error(429, "已有一轮评测进行中"))?;
+            let start = Instant::now();
+            let provider = gateway::authorize_target(&call.host, &body).await?;
+            if call.request.path == "api/pelican" {
+                let prompt = body
+                    .prompt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && s.len() <= 16_000)
+                    .ok_or_else(|| api_error(400, "请输入不超过 16 KB 的提示词"))?;
+                let result = gateway::generate(&call.host, &body, &provider, prompt, 8192).await?;
+                return Ok(
+                    json!({"html":result.text, "model":body.model, "reported_model":result.model,
+                    "request_id":result.request_id, "usage":result.usage, "elapsed_ms":start.elapsed().as_millis()}),
+                );
+            }
+            if body.prompt.is_some() {
+                return Err(api_error(400, "指纹采样使用标准挑战，不能自定义提示词"));
+            }
+            let bank = Arc::clone(&app.bank);
+            let pinned = tokio::task::spawn_blocking(move || bank.load())
+                .await
+                .map_err(|_| api_error(502, "指纹库加载中断"))?
+                .map_err(|e| api_error(503, e))?;
+            let challenges = fingerprint::challenges().map_err(|e| api_error(502, e))?;
+            let mut outputs = Vec::with_capacity(3);
+            let mut ids = Vec::with_capacity(3);
+            let mut sample_errors = Vec::new();
+            for challenge in challenges.into_iter().take(3) {
+                match gateway::generate(&call.host, &body, &provider, &challenge.prompt, 4096).await
+                {
+                    Ok(sample) => {
+                        ids.push(sample.request_id);
+                        outputs.push(lmfpd::Output {
+                            text: sample.text,
+                            expected_count: challenge.expected_count,
+                        });
+                    }
+                    Err((status, message)) => {
+                        sample_errors.push(message);
+                        if matches!(status, 401 | 403 | 404 | 429 | 499 | 504) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut result = tokio::task::spawn_blocking(move || pinned.score(&outputs))
+                .await
+                .map_err(|_| api_error(502, "指纹评分中断"))?
+                .map_err(|e| api_error(502, e))?;
+            result["elapsed_ms"] = json!(start.elapsed().as_millis());
+            result["request_ids"] = json!(ids);
+            result["sample_errors"] = json!(sample_errors);
+            result["requested_model"] = json!(body.model);
+            Ok(result)
+        }
+        _ => Err(api_error(404, "未找到此评测接口")),
+    }
+}
+
+fn cache_file() -> PathBuf {
+    let root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(p).join(".cache"))
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    root.join("codex-proxy-model-check").join("dubias.cache")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let session = PluginSession::accept(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        SessionConfig::default(),
+    )
+    .await?;
+    let manifest = Manifest::from_author_slice(MANIFEST)?;
+    if session.handshake().plugin_id != PLUGIN_ID
+        || session.handshake().contributes != manifest.contributes
+    {
+        return Err("插件握手不匹配".into());
+    }
+    session.run(plugin(cache_file())?).await?;
+    Ok(())
+}
+
+fn plugin(
+    cache: PathBuf,
+) -> Result<gateway_plugin_sdk::client::ComposedPlugin, gateway_plugin_sdk::client::AuthorError> {
+    let app = Arc::new(App {
+        bank: Arc::new(fingerprint::Bank::new(cache)),
+        runs: Semaphore::new(1),
+    });
+    PluginBuilder::from_json(MANIFEST)?
+        .management(registration(), move |call| handle(Arc::clone(&app), call))?
+        .build()
+}

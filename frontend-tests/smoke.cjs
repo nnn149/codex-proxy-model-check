@@ -7,6 +7,9 @@ const { TextEncoder, TextDecoder } = require('node:util');
 const root = path.resolve(__dirname,'../frontend');
 const entry = fs.readFileSync(path.join(root,'index.html'),'utf8');
 const app = fs.readFileSync(path.join(root,'app.js'),'utf8');
+const css = fs.readFileSync(path.join(root,'app.css'),'utf8');
+for (const token of ['--z-card-bg','--z-button-primary-bg','--z-table-row-stripe-bg','--z-input-bg']) assert(css.includes('var('+token),token);
+assert.match(entry,/id="result-tabs"/); assert.doesNotMatch(entry,/class="hero"/);
 assert.doesNotMatch(entry, /<(?:iframe|frame|object|embed|template)\b/i);
 assert.match(entry, /<img id="preview"/);
 class Element {
@@ -97,7 +100,7 @@ const sleep=()=>new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls.filter(c=>c[0]==='api/fingerprint').map(c=>c[2].model),['M','N']);
   const summary=entries.get('summary').children.map(n=>n.textContent).join(' ');
   for (const expected of ['3 / 3','排名仅供参考','v-test','使用本地缓存','离线']) assert(summary.includes(expected));
-  assert.equal(entries.get('candidates').children[0].textContent,'nearest · 0.8');
+  assert.deepEqual(entries.get('candidates').children[0].children.map(x=>String(x.textContent)),['1','nearest','0.800']);
   const prior=calls.length; partial=true;
   entries.get('fingerprint').fire('click'); await sleep();
   assert.deepEqual(calls.slice(prior).map(c=>c[2].model),['M']);

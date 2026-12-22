@@ -3,7 +3,7 @@
   "name": "model-check",
   "displayName": "模型评测",
   "publisher": "nnn149",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "管理员手动运行单账号鹈鹕动画和模型指纹评测",
   "license": "Apache-2.0",
   "author": "nnn149",

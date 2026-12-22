@@ -80,12 +80,13 @@ function updateButtons() {
   by('target').disabled = busy;
   by('reset').disabled = busy;
   by('prompt').disabled = busy;
-  by('model-count').textContent = `已选 ${selections.length} / ${MAX_MODELS}，按选择顺序测试`;
-  by('pelican').textContent = `运行鹈鹕测试（${selections.length} 个请求）`;
-  by('fingerprint').textContent = `运行指纹检测（最多 ${selections.length * 3} 个请求）`;
+  by('model-count').textContent = `已选 ${selections.length} / ${MAX_MODELS}`;
+  by('pelican').textContent = `运行鹈鹕 · ${selections.length} 个请求`;
+  by('fingerprint').textContent = `运行指纹 · 最多 ${selections.length * 3} 个请求`;
 }
 function renderSelections() {
   by('selected-models').replaceChildren();
+  by('selection-empty').hidden = selections.length > 0;
   for (const model of selections) {
     const chip = document.createElement('button');
     chip.type = 'button'; chip.textContent = model + ' ×';
@@ -133,15 +134,15 @@ const decisionLabel = x => ({
 })[String(x)] ?? x;
 function renderResult(kind, input, data) {
   by('summary').replaceChildren(); by('candidates').replaceChildren();
-  by('preview-wrap').hidden = true; by('candidates').hidden = true;
+  by('preview-wrap').hidden = true; by('candidates').hidden = true; by('candidates-wrap').hidden = true;
   by('preview').removeAttribute('src'); by('preview').hidden = true; currentPreview = null;
   by('result-error').hidden = true;
   by('result-title').textContent = input.model + (kind === 'pelican' ? ' · 鹈鹕动画' : ' · 模型指纹');
   fact('请求型号', input.model);
   const reported = data.reported_model ?? data.model;
   if (reported && reported !== input.model) fact('响应型号', reported);
-  if (data.usage != null) fact('用量', typeof data.usage === 'object' ? JSON.stringify(data.usage) : data.usage);
-  if (data.elapsed_ms != null) fact('耗时', data.elapsed_ms+' ms');
+  if (data.usage != null) fact('用量', formatUsage(data.usage));
+  if (data.elapsed_ms != null) fact('耗时', formatTime(data.elapsed_ms));
   if (kind === 'pelican') {
     fact('本次提示词', input.prompt);
     if (typeof data.html !== 'string' || !data.html.trim()) throw new Error('模型没有返回可显示的内容');
@@ -170,15 +171,50 @@ function renderResult(kind, input, data) {
     fact('指纹库提示', data.data_warning);
     if (Array.isArray(data.sample_errors)) fact('样本提示', data.sample_errors.map(e => typeof e === 'string' ? e : e?.message ?? JSON.stringify(e)).join('\n'));
     if (data.probability != null) fact('置信信息', data.probability);
-    for (const c of Array.isArray(data.candidates) ? data.candidates.slice(0,3) : []) {
+    for (const [index,c] of (Array.isArray(data.candidates) ? data.candidates.slice(0,3) : []).entries()) {
       const li = document.createElement('li');
-      li.textContent = String(c.model ?? '未知')+(c.score == null ? '' : ' · '+String(c.score));
+      li.append(textSpan('rank-index',index+1), textSpan('rank-name',c.model ?? '未知'), textSpan('rank-score',c.score == null ? '—' : Number.isFinite(Number(c.score)) ? Number(c.score).toFixed(3) : String(c.score)));
       by('candidates').append(li);
     }
     by('candidates').hidden = !by('candidates').childElementCount;
+    by('candidates-wrap').hidden = by('candidates').hidden;
   }
   by('result').hidden = false;
   by('result-title').focus();
+}
+function textSpan(className, value) {
+  const span = document.createElement('span');
+  span.className = className; span.textContent = String(value); return span;
+}
+function formatTime(ms) {
+  const n = Number(ms);
+  if (ms == null || !Number.isFinite(n)) return '—';
+  if (n < 1000) return Math.round(n)+' ms';
+  if (n < 60000) return (n/1000).toFixed(1)+' s';
+  return Math.floor(n/60000)+'m '+Math.round((n%60000)/1000)+'s';
+}
+function formatUsage(value) {
+  if (typeof value !== 'object' || value === null) return String(value);
+  const input = value.input_tokens ?? value.inputTokens;
+  const output = value.output_tokens ?? value.outputTokens;
+  const total = value.total_tokens ?? value.totalTokens;
+  const pieces = [input == null ? null : '输入 '+input,output == null ? null : '输出 '+output,total == null ? null : '合计 '+total].filter(Boolean);
+  return pieces.length ? pieces.join(' · ') : JSON.stringify(value);
+}
+function refreshHistory() {
+  by('result-empty').hidden = cards.length > 0;
+  by('result-count').textContent = cards.length+' 条记录';
+}
+function updateRow(card, state) {
+  const {tab,kind,input,data} = card;
+  const label = ({running:'进行中',complete:'完成',partial:'样本不足',failed:'未完成'})[state];
+  const status = textSpan('tag row-state',label);
+  status.dataset.state = state;
+  tab.className='result-row';
+  tab.setAttribute('aria-label',input.model+' '+label+'，查看详情');
+  const prediction = typeof data?.prediction === 'string' ? data.prediction : data?.prediction?.model;
+  const summary = state==='partial' ? (data?.valid_samples ?? 0)+' / 3 样本' : state==='complete' ? (kind==='pelican'?'生成结果':prediction ?? '无确定候选') : '—';
+  tab.replaceChildren(textSpan('row-model',input.model),textSpan('row-kind',kind==='pelican'?'鹈鹕动画':'模型指纹'),status,textSpan('row-summary',summary),textSpan('row-time',formatTime(data?.elapsed_ms)),textSpan('row-action','详情 ›'));
 }
 function showCard(card) {
   activeCard = card;
@@ -186,11 +222,11 @@ function showCard(card) {
   if (card.data) {
     renderResult(card.kind,card.input,card.data);
   } else {
-    by('summary').replaceChildren(); by('candidates').hidden = true;
+    by('summary').replaceChildren(); by('candidates').hidden = true; by('candidates-wrap').hidden = true;
     by('preview-wrap').hidden = true; by('preview').removeAttribute('src');
     by('source').textContent = ''; currentPreview = null;
     by('result-title').textContent = card.input.model;
-    by('result-error').textContent = card.error || '等待执行';
+    by('result-error').textContent = card.error || '评测进行中，结果将在完成后显示';
     by('result-error').hidden = false; by('result').hidden = false;
   }
 }
@@ -229,24 +265,26 @@ async function run(kind, chosenPrompt = prompt()) {
       const input = {...targeting,model,...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
       const tab = document.createElement('button'); tab.type = 'button';
       const card = {tab,kind,input};
-      tab.textContent = model + ' · 运行中';
+      updateRow(card,'running');
       tab.addEventListener('click', () => showCard(card));
       cards.push(card); by('result-tabs').append(tab); showCard(card);
       if (cards.length > 30) cards.shift().tab.remove();
+      refreshHistory();
       const progress = text => status(`${index+1} / ${models.length} · ${model} · ${text}`);
       progress('正在测试');
       try {
         card.data = kind === 'pelican' ? await runPelican(input,progress) : await ask(kind,input);
-        tab.textContent = model + ' · 完成';
+        const incomplete = kind === 'fingerprint' && (card.data.sample_errors?.length || Number(card.data.valid_samples) < 3);
+        updateRow(card,incomplete?'partial':'complete');
         if (activeCard === card) showCard(card);
-        if (kind === 'fingerprint' && (card.data.sample_errors?.length || Number(card.data.valid_samples) < 3)) {
+        if (incomplete) {
           status('检测未取得完整样本。已停止本批次，剩余模型未发送请求。',true);
           failed = true; break;
         }
         completed++;
       } catch (error) {
         card.data = null; card.error = error.message || '测试失败';
-        tab.textContent = model + ' · 未完成';
+        updateRow(card,'failed');
         if (activeCard === card) showCard(card);
         status(`${model}：${card.error}（剩余模型未发送请求）`,true);
         failed = true; break;

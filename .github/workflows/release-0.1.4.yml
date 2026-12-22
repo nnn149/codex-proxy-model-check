@@ -2,7 +2,7 @@ name: Package and publish 0.1.4
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/release-0.1.4.yml']
+    paths: ['.github/workflows/release-0.1.4.yml', 'scripts/smoke-docker.sh']
   workflow_dispatch:
 permissions:
   contents: write

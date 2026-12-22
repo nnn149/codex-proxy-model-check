@@ -109,19 +109,21 @@ for id in (job['job_id'],second['job_id']):
     subprocess.run(['docker','exec',container,'test','-f','/app/.runtime/data/nnn149-model-check/history/'+id+'.json'],check=True)
 
 def recreate():
-    global base,prefix
+    global base,prefix,opener
     subprocess.run(['docker','rm','-f',container],check=True,stdout=subprocess.DEVNULL)
     subprocess.run(['bash',work+'/start-gateway.sh',scope,work],check=True)
     base='http://'+subprocess.check_output(['docker','port',container,'8080/tcp'],text=True).splitlines()[0]
+    # Match the image health check: success is any 2xx, including 204 No Content.
+    # Use a fresh cookie jar after the published port changes.
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     for _ in range(90):
-        try:
-            with opener.open(base+'/healthz',timeout=3) as r:
-                if r.status==200: break
-        except Exception: pass
+        probe=subprocess.run(['curl','-fsS','--max-time','3',base+'/healthz'],capture_output=True,text=True)
+        if probe.returncode==0: break
         time.sleep(1)
-    else: raise AssertionError('Gateway not healthy after container recreation')
+    else: raise AssertionError(('Gateway not healthy after container recreation',base,probe.stderr))
     _, r=get('/api/auth/login',{'mode':'admin','username':'admin@cpr.local','password':'smoke-admin-only-8k3p2'},'application/json')
     assert r['data']['role']=='admin'
+    last_error=None
     for _ in range(45):
         try:
             _, r=get('/api/admin/plugins/extensions')
@@ -132,9 +134,9 @@ def recreate():
                 t=ext['target']
                 prefix=f"/api/admin/plugins/extensions/{t['instanceId']}/{sha}/{t['revision']}/api/api/"
                 return get(prefix+'history')[1]
-        except Exception: pass
+        except Exception as e: last_error=e
         time.sleep(1)
-    raise AssertionError('Durable history not loaded after gateway container recreation')
+    raise AssertionError(('Durable history not loaded after gateway container recreation',str(last_error)))
 history=recreate()
 assert history['total']==2,history
 record=get(prefix+'history-detail',{'id':job['job_id']},'application/json')[1]['record']

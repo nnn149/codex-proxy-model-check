@@ -1,7 +1,7 @@
 //! User-initiated long model jobs. The host's supervised maintenance call owns
 //! the model callback, so short management requests can poll without cancelling it.
-//! Memory-only, at most one job, never automatically replay after interruption.
-use super::{ApiResult, App, RunInput, api_error, gateway, identifier};
+//! At most one job in memory; terminal and pending metadata are durable.
+use super::{ApiResult, App, RunInput, api_error, gateway, history, identifier};
 use gateway_plugin_sdk::client::HostClient;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,10 +34,12 @@ enum State {
     Finished(ApiResult<Value>),
 }
 impl Job {
-    fn expire_queue(&mut self) {
+    fn expire_queue(&mut self, history: &history::History) {
         if matches!(&self.state, State::Queued{queued_at,..} if queued_at.elapsed() >= QUEUE_TIMEOUT)
         {
-            self.state = State::Finished(Err(api_error(504, "后台工作未及时启动，未发送模型请求")));
+            let result = Err(api_error(504, "后台工作未及时启动，未发送模型请求"));
+            let stored = history.finish(&self.id, &result);
+            self.state = State::Finished(stored.and(result));
         }
     }
     fn view(&self) -> Value {
@@ -51,13 +53,6 @@ impl Job {
         }
     }
 }
-fn valid_id(id: &str) -> ApiResult<()> {
-    if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(api_error(400, "评测任务标识无效，请刷新插件页面"))
-    }
-}
 pub(super) fn enqueue(app: &App, input: RunInput) -> ApiResult<Value> {
     identifier(&input.key_id)?;
     identifier(&input.account_id)?;
@@ -67,7 +62,7 @@ pub(super) fn enqueue(app: &App, input: RunInput) -> ApiResult<Value> {
         .as_deref()
         .ok_or_else(|| api_error(400, "请刷新插件页面后再开始评测"))?
         .to_owned();
-    valid_id(&id)?;
+    history::valid_id(&id)?;
     input
         .prompt
         .as_deref()
@@ -78,14 +73,18 @@ pub(super) fn enqueue(app: &App, input: RunInput) -> ApiResult<Value> {
         .lock()
         .map_err(|_| api_error(503, "任务状态不可用"))?;
     if let Some(job) = slot.as_mut() {
-        job.expire_queue();
+        job.expire_queue(&app.history);
     }
     if let Some(job) = slot.as_ref().filter(|j| j.id == id) {
         return Ok(job.view()); // same click is never executed again
     }
+    if let Some(record) = app.history.get(&id)? {
+        return Ok(record.job_view());
+    }
     let permit = Arc::clone(&app.runs)
         .try_acquire_owned()
-        .map_err(|_| api_error(429, "已有一轮评测进行中"))?;
+        .map_err(|_| api_error(409, "已有一轮评测进行中，请稍候"))?;
+    app.history.begin(&id, "pelican", &input, "queued")?;
     *slot = Some(Job {
         id,
         state: State::Queued {
@@ -97,23 +96,36 @@ pub(super) fn enqueue(app: &App, input: RunInput) -> ApiResult<Value> {
     Ok(json!({"state":"queued"}))
 }
 pub(super) fn status(app: &App, input: StatusInput) -> ApiResult<Value> {
-    valid_id(&input.job_id)?;
+    history::valid_id(&input.job_id)?;
     let mut slot = app
         .pelican
         .lock()
         .map_err(|_| api_error(503, "任务状态不可用"))?;
     if let Some(job) = slot.as_mut() {
-        job.expire_queue();
+        job.expire_queue(&app.history);
     }
-    slot.as_ref()
-        .filter(|j| j.id == input.job_id)
-        .map(Job::view)
+    if let Some(job) = slot.as_ref().filter(|j| j.id == input.job_id) {
+        return Ok(job.view());
+    }
+    app.history
+        .get(&input.job_id)?
+        .map(|r| r.job_view())
         .ok_or_else(|| {
             api_error(
                 404,
                 "找不到该评测任务；若插件曾重启，请先查询模型调用记录，不要直接重试",
             )
         })
+}
+pub(super) fn forget(app: &App, id: &str) {
+    if let Ok(mut slot) = app.pelican.lock() {
+        if slot
+            .as_ref()
+            .is_some_and(|job| job.id == id && matches!(job.state, State::Finished(_)))
+        {
+            *slot = None;
+        }
+    }
 }
 struct RunningGuard {
     app: Arc<App>,
@@ -127,7 +139,8 @@ impl RunningGuard {
                 .as_mut()
                 .filter(|j| j.id == self.id && matches!(j.state, State::Running))
             {
-                job.state = State::Finished(result);
+                let stored = self.app.history.finish(&self.id, &result);
+                job.state = State::Finished(stored.and(result));
             }
         }
     }
@@ -155,7 +168,14 @@ fn take_job(app: &Arc<App>) -> Option<(RunInput, RunningGuard)> {
         unreachable!()
     };
     if queued_at.elapsed() >= QUEUE_TIMEOUT {
-        job.state = State::Finished(Err(api_error(504, "后台工作未及时启动，未发送模型请求")));
+        let result = Err(api_error(504, "后台工作未及时启动，未发送模型请求"));
+        job.state = State::Finished(app.history.finish(&job.id, &result).and(result));
+        return None;
+    }
+    if let Err(error) = app.history.running(&job.id) {
+        let result = Err(error);
+        let _ = app.history.finish(&job.id, &result);
+        job.state = State::Finished(result);
         return None;
     }
     Some((
@@ -175,7 +195,7 @@ pub(super) async fn reconcile(app: Arc<App>, host: &HostClient) {
     let result = tokio::time::timeout(JOB_TIMEOUT, async {
         let provider = gateway::authorize_target(host, &input).await?;
         let prompt = input.prompt.as_deref().ok_or_else(|| api_error(400, "提示词缺失"))?;
-        let response = gateway::generate(host, &input, &provider, prompt, 8192).await?;
+        let response = gateway::generate_pelican(host, &input, &provider, prompt, 8192).await?;
         Ok(json!({"html":response.text,"model":input.model,"reported_model":response.model,
             "request_id":response.request_id,"usage":response.usage,"elapsed_ms":start.elapsed().as_millis()}))
     }).await.unwrap_or_else(|_| Err(api_error(504,"鹈鹕测试超过 10 分钟，已结束等待；请先查询模型调用记录再决定是否重试")));
@@ -185,13 +205,16 @@ pub(super) async fn reconcile(app: Arc<App>, host: &HostClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn app() -> Arc<App> {
-        let cache = std::env::temp_dir().join("unused-pelican-test");
-        Arc::new(App {
+    fn app() -> (tempfile::TempDir, Arc<App>) {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("unused-pelican-test");
+        let app = Arc::new(App {
+            history: history::History::new(cache.with_file_name("history")),
             bank: Arc::new(crate::fingerprint::Bank::new(cache)),
             runs: Arc::new(tokio::sync::Semaphore::new(1)),
             pelican: std::sync::Mutex::new(None),
-        })
+        });
+        (directory, app)
     }
     fn input(id: &str) -> RunInput {
         RunInput {
@@ -200,11 +223,13 @@ mod tests {
             model: "m".into(),
             prompt: Some("pelican".into()),
             job_id: Some(id.into()),
+            account_name: None,
+            key_name: None,
         }
     }
     #[test]
     fn interrupted_worker_records_unknown_and_never_replays() {
-        let app = app();
+        let (_directory, app) = app();
         let id = "a".repeat(32);
         enqueue(&app, input(&id)).unwrap();
         let (_, guard) = take_job(&app).unwrap();
@@ -213,7 +238,7 @@ mod tests {
             "running"
         );
         assert!(take_job(&app).is_none());
-        assert_eq!(enqueue(&app, input(&"b".repeat(32))).unwrap_err().0, 429);
+        assert_eq!(enqueue(&app, input(&"b".repeat(32))).unwrap_err().0, 409);
         drop(guard);
         let state = status(&app, StatusInput { job_id: id }).unwrap();
         assert_eq!(state["state"], "failed");
@@ -223,7 +248,7 @@ mod tests {
     }
     #[test]
     fn expired_queue_never_dispatches_and_releases_permit() {
-        let app = app();
+        let (_directory, app) = app();
         let id = "a".repeat(32);
         enqueue(&app, input(&id)).unwrap();
         {

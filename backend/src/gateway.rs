@@ -4,8 +4,10 @@ use gateway_plugin_sdk::{
     call::{
         data::{AccessQuery, AccountFacts, AccountFactsQuery},
         host::{
-            KeyListRequest, KeyListResult, MODEL_EXECUTE, ModelEventBatch, ModelExecuteRequest,
-            ModelExecuteResult, ModelListRequest, ModelListResult, ModelOperation,
+            KeyListRequest, KeyListResult, MODEL_EXECUTE, MODEL_EXECUTE_STREAM, MODEL_STREAM_CLOSE,
+            MODEL_STREAM_READ, ModelEventBatch, ModelExecuteRequest, ModelExecuteResult,
+            ModelListRequest, ModelListResult, ModelOperation, ModelStreamCloseRequest,
+            ModelStreamReadRequest, ModelStreamReadResult, ModelStreamResult,
         },
         model::{CanonicalEvent, FinishReason, Usage, WirePayload},
     },
@@ -17,15 +19,67 @@ use std::collections::{BTreeMap, HashSet};
 
 const PROTOCOL: &str = "openai";
 const MAX_OUTPUT: usize = 256 * 1024;
+// Codex Proxy RS v3.67.0 RpcLimits::maximum_buffered_body_bytes.
+const STREAM_READ_LIMIT: u32 = 1024 * 1024;
 
 fn map_error(error: PluginFault) -> (u16, String) {
+    let details = error.details.as_ref();
+    if error.http_status == Some(429)
+        || (error.http_status.is_none() && error.code == ErrorCode::Capacity)
+    {
+        let kind = details.and_then(|d| d["kind"].as_str());
+        let (status, reason) = if error.http_status == Some(429) {
+            (429, "上游返回 HTTP 429（限流或额度不足）")
+        } else {
+            match kind {
+                Some("key_rate_limited") => (429, "所选 Key 已达到速率限制"),
+                Some("key_concurrency_limited") => (429, "所选 Key 的并发已满"),
+                Some("budget_exhausted") => (429, "所选 Key 或分组的预算已用完"),
+                Some("quota_exhausted" | "account_pool_quota_exhausted") => {
+                    (429, "所选账号或分组的额度已用完")
+                }
+                Some("rate_limited") => (429, "模型请求被网关或上游限流"),
+                Some("concurrency_queue_full" | "concurrency_queue_timeout") => {
+                    (429, "网关的并发队列已满或已超时")
+                }
+                Some("account_capacity_unavailable" | "no_available_provider") => {
+                    (503, "所选账号当前没有可用的模型路由或执行容量")
+                }
+                Some("middleware_capacity_unavailable") => (503, "网关中间件当前繁忙"),
+                _ if matches!(
+                    error.message.as_str(),
+                    "model response requires streaming"
+                        | "model event batch is too large"
+                        | "model event exceeds the requested read size"
+                        | "model event exceeds the stream payload limit"
+                ) =>
+                {
+                    (502, "模型响应超过宿主的事件传输上限")
+                }
+                _ => (503, "插件宿主暂时无法处理该请求（并非上游 HTTP 429）"),
+            }
+        };
+        // Never expose raw gateway diagnostics (which can include upstream data).
+        let retry_ms = details.and_then(|d| {
+            d["retry_after_ms"]
+                .as_u64()
+                .or_else(|| d["provider"]["retry_after_ms"].as_u64())
+        });
+        let advice = if let Some(ms) = retry_ms.filter(|ms| *ms > 0) {
+            format!("；建议至少等待 {} 秒后手动重试", ms.div_ceil(1000))
+        } else if status == 429 {
+            "；请检查此 Key 或账号的额度与并发，等待恢复后手动重试".to_owned()
+        } else {
+            String::new()
+        };
+        return api_error(status, format!("{reason}{advice}"));
+    }
     let status = match error.http_status {
         Some(status) if (400..600).contains(&status) => status,
         _ => match error.code {
             ErrorCode::PermissionDenied => 403,
             ErrorCode::InvalidInput => 400,
             ErrorCode::Timeout => 504,
-            ErrorCode::Capacity => 429,
             ErrorCode::Cancelled => 499,
             _ => 502,
         },
@@ -174,6 +228,62 @@ pub async fn generate(
     extract(batch, meta.request_id)
 }
 
+/// Stream from the start to avoid the host's whole-response buffer cap. No
+/// buffered fallback: it could submit and bill the same job twice.
+pub async fn generate_pelican(
+    host: &HostClient,
+    input: &RunInput,
+    provider: &str,
+    prompt: &str,
+    token_cap: u32,
+) -> ApiResult<Generation> {
+    let request = target_request(input, provider);
+    let body = serde_json::to_vec(&json!({"model":input.model, "input":prompt,"stream":true,
+        "store":false, "max_output_tokens":token_cap}))
+    .map_err(|_| api_error(500, "无法编码模型请求"))?;
+    let (meta, _): (ModelStreamResult, _) = rpc(host, MODEL_EXECUTE_STREAM, &request, body).await?;
+    let read = ModelStreamReadRequest {
+        stream: meta.stream,
+        maximum_bytes: STREAM_READ_LIMIT,
+    };
+    let mut ended = false;
+    let result = async {
+        let mut output = Output::default();
+        loop {
+            let (page, bytes): (ModelStreamReadResult, _) =
+                rpc(host, MODEL_STREAM_READ, &read, Vec::new()).await?;
+            ended = page.end;
+            if page.events != 0 || !bytes.is_empty() {
+                let batch = ModelEventBatch::decode(&bytes)
+                    .map_err(|_| api_error(502, "网关响应格式不兼容"))?;
+                if usize::try_from(page.events).ok() != Some(batch.events.len()) {
+                    return Err(api_error(502, "网关响应事件数不一致"));
+                }
+                output.push(batch)?;
+            } else if !ended {
+                return Err(api_error(502, "网关返回了空的非终态流事件"));
+            }
+            if ended {
+                break;
+            }
+        }
+        output.finish(meta.request_id)
+    }
+    .await;
+    if !ended {
+        // Best-effort close on read failure. Host cancels on parent timeout.
+        let close = ModelStreamCloseRequest {
+            stream: read.stream,
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rpc::<_, Value>(host, MODEL_STREAM_CLOSE, &close, Vec::new()),
+        )
+        .await;
+    }
+    result
+}
+
 fn target_request(input: &RunInput, provider: &str) -> ModelExecuteRequest {
     ModelExecuteRequest {
         client_key_id: Some(input.key_id.clone()),
@@ -187,112 +297,175 @@ fn target_request(input: &RunInput, provider: &str) -> ModelExecuteRequest {
 }
 
 fn extract(batch: ModelEventBatch, request_id: String) -> ApiResult<Generation> {
-    let (mut text, mut response_wire, mut usage, mut model, mut terminal) =
-        (BTreeMap::<u32, String>::new(), None, None, None, None);
-    let mut bytes = 0;
-    for event in batch.events {
-        for item in event.facts {
-            match item {
-                CanonicalEvent::TextDelta { index, text: delta } => {
-                    bytes += delta.len();
-                    if bytes > MAX_OUTPUT {
-                        return Err(api_error(502, "模型文本输出超过预览上限"));
+    let mut output = Output::default();
+    output.push(batch)?;
+    output.finish(request_id)
+}
+
+#[derive(Default)]
+struct Output {
+    text: BTreeMap<u32, String>,
+    response_wire: Option<Value>,
+    usage: Option<Usage>,
+    model: Option<String>,
+    terminal: Option<FinishReason>,
+    bytes: usize,
+}
+
+impl Output {
+    fn push(&mut self, batch: ModelEventBatch) -> ApiResult<()> {
+        let Self {
+            text,
+            response_wire,
+            usage,
+            model,
+            terminal,
+            bytes,
+        } = self;
+        for event in batch.events {
+            for item in event.facts {
+                match item {
+                    CanonicalEvent::TextDelta { index, text: delta } => {
+                        if delta.is_empty() {
+                            continue;
+                        }
+                        *bytes += delta.len();
+                        if *bytes > MAX_OUTPUT {
+                            return Err(api_error(502, "模型文本输出超过预览上限"));
+                        }
+                        text.entry(index).or_default().push_str(&delta);
                     }
-                    text.entry(index).or_default().push_str(&delta);
-                }
-                CanonicalEvent::Completed {
-                    model: m, reason, ..
-                } => {
-                    terminal = Some(reason);
-                    if m.is_some() {
-                        model = m;
+                    CanonicalEvent::Completed {
+                        model: m, reason, ..
+                    } => {
+                        *terminal = Some(reason);
+                        if m.is_some() {
+                            *model = m;
+                        }
                     }
-                }
-                CanonicalEvent::Started { model: m, .. } => {
-                    if model.is_none() {
-                        model = m;
+                    CanonicalEvent::Started { model: m, .. } => {
+                        if model.is_none() {
+                            *model = m;
+                        }
                     }
+                    CanonicalEvent::Usage { usage: u } => *usage = Some(u),
+                    _ => {}
                 }
-                CanonicalEvent::Usage { usage: u } => usage = Some(u),
-                _ => {}
+            }
+            if let Some(wire) = event.wire {
+                *response_wire = match wire.payload {
+                    WirePayload::RawJson { body } => serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .or_else(|| response_wire.take()),
+                    WirePayload::Json { data, .. }
+                        if data.get("output").is_some() || data.get("status").is_some() =>
+                    {
+                        Some(data)
+                    }
+                    _ => response_wire.take(),
+                };
             }
         }
-        if let Some(wire) = event.wire {
-            response_wire = match wire.payload {
-                WirePayload::RawJson { body } => serde_json::from_slice::<Value>(&body)
-                    .ok()
-                    .or(response_wire),
-                WirePayload::Json { data, .. }
-                    if data.get("output").is_some() || data.get("status").is_some() =>
-                {
-                    Some(data)
-                }
-                _ => response_wire,
-            };
-        }
+        Ok(())
     }
-    if terminal.is_some_and(|x| x != FinishReason::Stop) {
-        return Err(api_error(502, "模型未完整返回正文"));
-    }
-    let text = if text.is_empty() {
-        let value = response_wire
-            .as_ref()
-            .ok_or_else(|| api_error(502, "模型未返回文本"))?;
-        if value.get("status").and_then(Value::as_str) != Some("completed") {
-            return Err(api_error(502, "模型未完成生成"));
+    fn finish(self, request_id: String) -> ApiResult<Generation> {
+        let Self {
+            text,
+            response_wire,
+            usage,
+            mut model,
+            terminal,
+            ..
+        } = self;
+        if terminal.is_some_and(|x| x != FinishReason::Stop) {
+            return Err(api_error(502, "模型未完整返回正文"));
         }
-        if model.is_none() {
-            model = value
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
-        value
-            .get("output")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|item| {
-                item.get("type").and_then(Value::as_str) == Some("message")
-                    && item.get("role").and_then(Value::as_str) == Some("assistant")
-            })
-            .flat_map(|item| {
-                item.get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-            })
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("")
-    } else {
-        if terminal.is_none()
-            && response_wire
+        let text = if text.is_empty() {
+            let value = response_wire
                 .as_ref()
-                .and_then(|v| v.get("status"))
-                .and_then(Value::as_str)
-                != Some("completed")
-        {
-            return Err(api_error(502, "模型返回缺少完成状态"));
+                .ok_or_else(|| api_error(502, "模型未返回文本"))?;
+            if value.get("status").and_then(Value::as_str) != Some("completed") {
+                return Err(api_error(502, "模型未完成生成"));
+            }
+            if model.is_none() {
+                model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            value
+                .get("output")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("message")
+                        && item.get("role").and_then(Value::as_str) == Some("assistant")
+                })
+                .flat_map(|item| {
+                    item.get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        } else {
+            if terminal.is_none()
+                && response_wire
+                    .as_ref()
+                    .and_then(|v| v.get("status"))
+                    .and_then(Value::as_str)
+                    != Some("completed")
+            {
+                return Err(api_error(502, "模型返回缺少完成状态"));
+            }
+            text.into_values().collect::<Vec<_>>().join("")
+        };
+        if text.trim().is_empty() || text.len() > MAX_OUTPUT {
+            return Err(api_error(502, "模型文本为空或超过预览上限"));
         }
-        text.into_values().collect::<Vec<_>>().join("")
-    };
-    if text.trim().is_empty() || text.len() > MAX_OUTPUT {
-        return Err(api_error(502, "模型文本为空或超过预览上限"));
+        Ok(Generation {
+            text,
+            request_id,
+            model,
+            usage,
+        })
     }
-    Ok(Generation {
-        text,
-        request_id,
-        model,
-        usage,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gateway_plugin_sdk::call::model::ExecutionEvent;
+
+    #[test]
+    fn distinguishes_rate_limits_from_plugin_capacity_without_disclosing_details() {
+        let internal = PluginFault::new(ErrorCode::Capacity, "model response requires streaming");
+        let (status, message) = map_error(internal);
+        assert_eq!(status, 502);
+        assert!(message.contains("传输上限"));
+
+        let mut limited = PluginFault::new(ErrorCode::Capacity, "not rendered");
+        limited.details = Some(
+            json!({"kind":"key_concurrency_limited","retry_after_ms":1501,
+            "diagnostic":{"message":"not rendered"}}),
+        );
+        let (status, message) = map_error(limited);
+        assert_eq!(status, 429);
+        assert!(message.contains("Key 的并发已满"));
+        assert!(message.contains("2 秒"));
+        assert!(!message.contains("not rendered"));
+
+        let mut upstream = PluginFault::new(ErrorCode::Upstream, "private error");
+        upstream.http_status = Some(429);
+        let (status, message) = map_error(upstream);
+        assert_eq!(status, 429);
+        assert!(message.contains("上游返回 HTTP 429"));
+        assert!(!message.contains("private error"));
+    }
 
     #[test]
     fn model_call_carries_only_selected_account_and_provider() {
@@ -302,6 +475,8 @@ mod tests {
             model: "m".into(),
             prompt: None,
             job_id: None,
+            account_name: None,
+            key_name: None,
         };
         let b = RunInput {
             account_id: "b".into(),

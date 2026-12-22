@@ -257,8 +257,13 @@ async fn management_uses_only_selected_account_and_does_not_fallback() {
         peer.budgets.budget(Stage::Maintenance),
         Duration::from_secs(620)
     );
-    for (available, job_id) in [(true, "a".repeat(32)), (false, "b".repeat(32))] {
+    for (expected_error, job_id) in [
+        (None, "a".repeat(32)),
+        (Some(502), "b".repeat(32)),
+        (Some(429), "d".repeat(32)),
+    ] {
         let mut requests = 0;
+        let mut reads = 0;
         let body = json!({"account_id":"account-a","key_id":"test-key","model":"test-model","prompt":"生成鹈鹕动画","job_id":job_id});
         for _ in 0..2 {
             let (status, result) = peer
@@ -283,11 +288,11 @@ async fn management_uses_only_selected_account_and_does_not_fallback() {
             .api(
                 "POST",
                 "api/fingerprint",
-                Some(json!({"account_id":"account-b","key_id":"test-key","model":"test-model"})),
+                Some(json!({"account_id":"account-b","key_id":"test-key","model":"test-model","job_id":"f".repeat(32)})),
                 |_, _, _| panic!("concurrent run must be rejected"),
             )
             .await;
-        assert_eq!(status, 429);
+        assert_eq!(status, 409);
 
         let reconcile=peer.call_with("plugin.reconcile", Stage::Maintenance, json!({}), Vec::new(),
             |method,params,input| {
@@ -299,19 +304,47 @@ async fn management_uses_only_selected_account_and_does_not_fallback() {
                         let response=json!({"schema_version":1,"client_key_id":"test-key","accounts":[{"account_id":"account-a","allowed":true}]});
                         Ok((json!({}),serde_json::to_vec(&response).unwrap()))
                     }
-                    "host.model.execute" => {
+                    "host.model.execute_stream" => {
                         requests+=1;
                         assert_eq!(params["account_id"],"account-a");
                         assert_eq!(params["provider"],"openai");
                         assert_eq!(params["client_key_id"],"test-key");
                         let sent: Value=serde_json::from_slice(input).unwrap();
                         assert_eq!(sent["input"],"生成鹈鹕动画");
-                        if !available { return Err(PluginFault::new(ErrorCode::Upstream,"mock A unavailable")); }
-                        let events=vec![
-                            ExecutionEvent::canonical(CanonicalEvent::TextDelta{index:0,text:"<svg/>".into()}),
-                            ExecutionEvent::canonical(CanonicalEvent::Completed{id:"resp".into(),model:None,reason:FinishReason::Stop}),
+                        assert_eq!(sent["stream"],true);
+                        if expected_error == Some(502) {
+                            return Err(PluginFault::new(ErrorCode::Upstream,"mock A unavailable"));
+                        }
+                        Ok((json!({"request_id":"gateway-test-1","stream":"stream-a"}),Vec::new()))
+                    }
+                    "host.model.stream_read" => {
+                        reads+=1;
+                        assert_eq!(params["stream"],"stream-a");
+                        assert_eq!(params["maximum_bytes"],1024*1024);
+                        if expected_error == Some(429) {
+                            let mut fault=PluginFault::new(ErrorCode::Upstream,"secret upstream");
+                            fault.http_status=Some(429);
+                            fault.details=Some(json!({"provider":{"retry_after_ms":2500}}));
+                            return Err(fault);
+                        }
+                        if reads == 3 {
+                            return Ok((json!({"events":0,"end":true}),Vec::new()));
+                        }
+                        // Two batches together exceed the host's 1 MiB buffered limit.
+                        // Only public text deltas, never reasoning content, are retained.
+                        let mut events=vec![
+                            ExecutionEvent::canonical(CanonicalEvent::ReasoningDelta{index:0,text:"r".repeat(550_000)}),
+                            ExecutionEvent::canonical(CanonicalEvent::TextDelta{index:0,text:if reads==1 {"<svg".into()} else {"/>".into()}}),
                         ];
-                        Ok((json!({"request_id":"gateway-test-1","events":2}),ModelEventBatch{events}.encode().unwrap()))
+                        if reads == 2 {
+                            events.push(ExecutionEvent::canonical(CanonicalEvent::Completed{id:"resp".into(),model:None,reason:FinishReason::Stop}));
+                        }
+                        Ok((json!({"events":events.len(),"end":false}),ModelEventBatch{events}.encode().unwrap()))
+                    }
+                    "host.model.stream_close" => {
+                        assert_eq!(expected_error,Some(429));
+                        assert_eq!(params["stream"],"stream-a");
+                        Ok((json!({}),Vec::new()))
                     }
                     _ => panic!("unexpected callback: {method}"),
                 }
@@ -337,13 +370,20 @@ async fn management_uses_only_selected_account_and_does_not_fallback() {
             )
             .await;
         assert_eq!(status, 200);
-        if available {
+        if let Some(expected_error) = expected_error {
+            assert_eq!(result["state"], "failed");
+            assert_eq!(result["status"], expected_error);
+            assert!(result.get("result").is_none());
+            if expected_error == 429 {
+                let error = result["error"].as_str().unwrap();
+                assert!(error.contains("上游返回 HTTP 429"));
+                assert!(error.contains("3 秒"));
+                assert!(!error.contains("secret upstream"));
+            }
+        } else {
+            assert_eq!(reads, 3);
             assert_eq!(result["state"], "completed");
             assert_eq!(result["result"]["html"], "<svg/>");
-        } else {
-            assert_eq!(result["state"], "failed");
-            assert_eq!(result["status"], 502);
-            assert!(result.get("result").is_none());
         }
     }
 }
@@ -386,7 +426,7 @@ async fn management_status_is_available_while_model_callback_is_pending() {
             "host.data.access.check" => {
                 json!({"schema_version":1,"client_key_id":"test-key","accounts":[{"account_id":"account-a","allowed":true}]})
             }
-            "host.model.execute" => {
+            "host.model.execute_stream" => {
                 pending = Some(cb);
                 break;
             }
@@ -425,11 +465,46 @@ async fn management_status_is_available_while_model_callback_is_pending() {
     peer.send(Frame {
         message: Message::Result {
             id: pending.expect("model callback"),
-            result: json!({"request_id":"test-long","events":2}),
+            result: json!({"request_id":"test-long","stream":"test-long-stream"}),
         },
-        payload: ModelEventBatch { events }.encode().unwrap(),
+        payload: Vec::new(),
     })
     .await;
+    for page in 0..2 {
+        let frame = peer.receive().await;
+        let Message::Callback {
+            id: cb,
+            parent_id,
+            method,
+            params,
+        } = frame.message
+        else {
+            panic!("expected stream reader");
+        };
+        assert_eq!(parent_id, parent);
+        assert_eq!(method, "host.model.stream_read");
+        assert_eq!(params["stream"], "test-long-stream");
+        let (events_count, payload) = if page == 0 {
+            (
+                2,
+                ModelEventBatch {
+                    events: events.clone(),
+                }
+                .encode()
+                .unwrap(),
+            )
+        } else {
+            (0, Vec::new())
+        };
+        peer.send(Frame {
+            message: Message::Result {
+                id: cb,
+                result: json!({"events":events_count, "end":page == 1}),
+            },
+            payload,
+        })
+        .await;
+    }
     let frame = peer.receive().await;
     assert!(matches!(frame.message,Message::Result{id,..} if id==parent));
     let (_, complete) = peer
@@ -442,4 +517,38 @@ async fn management_status_is_available_while_model_callback_is_pending() {
         .await;
     assert_eq!(complete["state"], "completed");
     assert_eq!(complete["result"]["request_id"], "test-long");
+    let (_, history) = peer
+        .api("GET", "api/history", None, |_, _, _| {
+            panic!("history cannot spend tokens")
+        })
+        .await;
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["records"][0]["model"], "test-model");
+    assert_eq!(history["records"][0]["account_id"], "account-a");
+    assert_eq!(history["records"][0]["key_id"], "test-key");
+    assert!(history["records"][0]["result"].get("html").is_none());
+    let (_, detail) = peer
+        .api(
+            "POST",
+            "api/history-detail",
+            Some(json!({"id":id})),
+            |_, _, _| panic!("history cannot spend tokens"),
+        )
+        .await;
+    assert_eq!(detail["record"]["result"]["html"], "<svg/>");
+    let (_, deleted) = peer
+        .api(
+            "POST",
+            "api/history-delete",
+            Some(json!({"id":id})),
+            |_, _, _| panic!("delete cannot spend tokens"),
+        )
+        .await;
+    assert_eq!(deleted["deleted"], true);
+    let (_, history) = peer
+        .api("GET", "api/history", None, |_, _, _| {
+            panic!("history cannot spend tokens")
+        })
+        .await;
+    assert_eq!(history["total"], 0);
 }

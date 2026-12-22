@@ -1,5 +1,6 @@
 mod fingerprint;
 mod gateway;
+mod history;
 mod pelican;
 #[cfg(test)]
 mod rpc_test;
@@ -29,6 +30,7 @@ struct App {
     bank: Arc<fingerprint::Bank>,
     runs: Arc<Semaphore>,
     pelican: Mutex<Option<pelican::Job>>,
+    history: history::History,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +49,10 @@ struct RunInput {
     prompt: Option<String>,
     #[serde(default)]
     job_id: Option<String>,
+    #[serde(default)]
+    account_name: Option<String>,
+    #[serde(default)]
+    key_name: Option<String>,
 }
 
 type ApiResult<T> = Result<T, (u16, String)>;
@@ -81,6 +87,10 @@ fn registration() -> ManagementRegistration {
             ("POST", "pelican"),
             ("POST", "pelican-status"),
             ("POST", "fingerprint"),
+            ("GET", "history"),
+            ("POST", "history-page"),
+            ("POST", "history-detail"),
+            ("POST", "history-delete"),
         ]
         .into_iter()
         .map(|(method, path)| ManagementRoute {
@@ -143,6 +153,17 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> ApiResult<Valu
         }
         ("POST", "api/pelican") => pelican::enqueue(&app, decode(call)?),
         ("POST", "api/pelican-status") => pelican::status(&app, decode(call)?),
+        ("GET", "api/history") => app.history.list(0),
+        ("POST", "api/history-page") => {
+            app.history.list(decode::<history::PageInput>(call)?.offset)
+        }
+        ("POST", "api/history-detail") => app.history.detail(&decode::<history::IdInput>(call)?.id),
+        ("POST", "api/history-delete") => {
+            let input: history::IdInput = decode(call)?;
+            let result = app.history.delete(&input.id)?;
+            pelican::forget(app, &input.id);
+            Ok(result)
+        }
         ("POST", "api/fingerprint") => {
             let body: RunInput = decode(call)?;
             identifier(&body.key_id)?;
@@ -151,64 +172,95 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> ApiResult<Valu
             let _slot = app
                 .runs
                 .try_acquire()
-                .map_err(|_| api_error(429, "已有一轮评测进行中"))?;
-            let start = Instant::now();
-            let provider = gateway::authorize_target(&call.host, &body).await?;
-            if body.prompt.is_some() || body.job_id.is_some() {
+                .map_err(|_| api_error(409, "已有一轮评测进行中，请稍候"))?;
+            if body.prompt.is_some() {
                 return Err(api_error(400, "指纹采样使用标准挑战，不能自定义提示词"));
             }
-            let bank = Arc::clone(&app.bank);
-            let pinned = tokio::task::spawn_blocking(move || bank.load())
-                .await
-                .map_err(|_| api_error(502, "指纹库加载中断"))?
-                .map_err(|e| api_error(503, e))?;
-            let challenges = fingerprint::challenges().map_err(|e| api_error(502, e))?;
-            let mut outputs = Vec::with_capacity(3);
-            let mut ids = Vec::with_capacity(3);
-            let mut sample_errors = Vec::new();
-            for challenge in challenges.into_iter().take(3) {
-                match gateway::generate(&call.host, &body, &provider, &challenge.prompt, 4096).await
-                {
-                    Ok(sample) => {
-                        ids.push(sample.request_id);
-                        outputs.push(lmfpd::Output {
-                            text: sample.text,
-                            expected_count: challenge.expected_count,
-                        });
-                    }
-                    Err((status, message)) => {
-                        sample_errors.push(message);
-                        if matches!(status, 401 | 403 | 404 | 429 | 499 | 504) {
-                            break;
-                        }
-                    }
-                }
-            }
-            let mut result = tokio::task::spawn_blocking(move || pinned.score(&outputs))
-                .await
-                .map_err(|_| api_error(502, "指纹评分中断"))?
-                .map_err(|e| api_error(502, e))?;
-            result["elapsed_ms"] = json!(start.elapsed().as_millis());
-            result["request_ids"] = json!(ids);
-            result["sample_errors"] = json!(sample_errors);
-            result["requested_model"] = json!(body.model);
-            Ok(result)
+            let id = body.job_id.clone().unwrap_or_else(history::new_id);
+            history::valid_id(&id)?;
+            app.history.begin(&id, "fingerprint", &body, "running")?;
+            let mut guard = HistoryGuard {
+                history: &app.history,
+                id,
+                completed: false,
+            };
+            let result = fingerprint_run(app, call, body).await;
+            guard.finish(&result)?;
+            result
         }
         _ => Err(api_error(404, "未找到此评测接口")),
     }
 }
 
+struct HistoryGuard<'a> {
+    history: &'a history::History,
+    id: String,
+    completed: bool,
+}
+impl HistoryGuard<'_> {
+    fn finish(&mut self, result: &ApiResult<Value>) -> ApiResult<()> {
+        let outcome = self.history.finish(&self.id, result);
+        self.completed = true;
+        outcome
+    }
+}
+impl Drop for HistoryGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.history.finish(
+                &self.id,
+                &Err(api_error(499, "评测中断，结果未知；请先查询模型调用记录")),
+            );
+        }
+    }
+}
+
+async fn fingerprint_run(
+    app: &App,
+    call: &TypedCall<ManagementRequest>,
+    body: RunInput,
+) -> ApiResult<Value> {
+    let start = Instant::now();
+    let provider = gateway::authorize_target(&call.host, &body).await?;
+    let bank = Arc::clone(&app.bank);
+    let pinned = tokio::task::spawn_blocking(move || bank.load())
+        .await
+        .map_err(|_| api_error(502, "指纹库加载中断"))?
+        .map_err(|e| api_error(503, e))?;
+    let challenges = fingerprint::challenges().map_err(|e| api_error(502, e))?;
+    let mut outputs = Vec::with_capacity(3);
+    let mut ids = Vec::with_capacity(3);
+    let mut sample_errors = Vec::new();
+    for challenge in challenges.into_iter().take(3) {
+        match gateway::generate(&call.host, &body, &provider, &challenge.prompt, 4096).await {
+            Ok(sample) => {
+                ids.push(sample.request_id);
+                outputs.push(lmfpd::Output {
+                    text: sample.text,
+                    expected_count: challenge.expected_count,
+                });
+            }
+            Err((status, message)) => {
+                sample_errors.push(message);
+                if matches!(status, 401 | 403 | 404 | 429 | 499 | 504) {
+                    break;
+                }
+            }
+        }
+    }
+    let mut result = tokio::task::spawn_blocking(move || pinned.score(&outputs))
+        .await
+        .map_err(|_| api_error(502, "指纹评分中断"))?
+        .map_err(|e| api_error(502, e))?;
+    result["elapsed_ms"] = json!(start.elapsed().as_millis());
+    result["request_ids"] = json!(ids);
+    result["sample_errors"] = json!(sample_errors);
+    result["requested_model"] = json!(body.model);
+    Ok(result)
+}
+
 fn cache_file() -> PathBuf {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|p| !p.is_empty())
-                .map(|p| PathBuf::from(p).join(".cache"))
-        })
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    root.join("codex-proxy-model-check").join("dubias.cache")
+    history::data_directory().join("dubias.cache")
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -238,6 +290,7 @@ fn plugin(
     cache: PathBuf,
 ) -> Result<gateway_plugin_sdk::client::ComposedPlugin, gateway_plugin_sdk::client::AuthorError> {
     let app = Arc::new(App {
+        history: history::History::new(cache.with_file_name("history")),
         bank: Arc::new(fingerprint::Bank::new(cache)),
         runs: Arc::new(Semaphore::new(1)),
         pelican: Mutex::new(None),

@@ -166,3 +166,6 @@ summary{cursor:pointer;color:var(--primary-text);font-weight:650}
 #candidates-wrap{margin-top:0}
 @media(max-width:860px){.detail-layout:has(.preview-area[hidden]){grid-template-columns:1fr}}
 @media(max-width:530px){.result-row{grid-template-columns:minmax(0,1fr) auto}.row-summary{grid-row:3;grid-column:1 / -1;font-size:.82rem;color:var(--muted)}}
+.history-record{padding:14px 0;border-top:1px solid var(--border);overflow-wrap:anywhere}
+.history-info{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
+.history-record .actions{margin-top:8px}

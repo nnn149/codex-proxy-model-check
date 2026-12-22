@@ -9,6 +9,7 @@ cleanup() {
   if [ "${passed:-0}" != 1 ]; then tail -80 "$work/gateway.log" >&2; fi
   docker rm -f -v "$prefix-gateway" "$prefix-redis" "$prefix-postgres" >/dev/null 2>&1 || :
   docker network rm "$prefix" >/dev/null 2>&1 || :
+  docker volume rm "$prefix-data" >/dev/null 2>&1 || :
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -29,31 +30,43 @@ for i in {1..90}; do
   docker exec "$prefix-postgres" pg_isready -h 127.0.0.1 -U codex_proxy -d codex_proxy >/dev/null 2>&1 && break
   sleep 1
 done
+docker volume create "$prefix-data" >/dev/null
+cat > "$work/start-gateway.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+prefix="$1"
+work="$2"
 docker run -d --name "$prefix-gateway" --network "$prefix" --publish 127.0.0.1::8080 \
   --mount "type=bind,source=$work/config.yaml,target=/app/deploy/config.yaml,readonly" \
+  --volume "$prefix-data:/app/.runtime/data" \
   -e CPR_DATABASE_URL=postgres://codex_proxy@postgres:5432/codex_proxy \
   -e CPR_REDIS_URL=redis://redis:6379/ -e CPR_SERVER_HOST=0.0.0.0 -e CPR_SERVER_PORT=8080 \
   -e CPR_WEB_DIST_DIR=/app/web/dist \
   ghcr.io/zyycn/codex-proxy-rs@sha256:481c86962facb34c4c73a7fcad712777746a901be08b38e02ec516b2e4551c63 >/dev/null
+SH
+bash "$work/start-gateway.sh" "$prefix" "$work"
 base="http://$(docker port "$prefix-gateway" 8080/tcp | head -1)"
 for i in {1..90}; do
   curl -fsS "$base/healthz" >/dev/null 2>&1 && break
   sleep 1
 done
-python3 - "$base" "$package" <<'PY'
-import hashlib, http.cookiejar, json, pathlib, sys, time, urllib.error, urllib.request
-base, package=sys.argv[1:3]
+python3 - "$base" "$package" "$prefix" "$work" <<'PY'
+import hashlib, http.cookiejar, json, pathlib, subprocess, sys, time, urllib.error, urllib.request
+base, package, scope, work=sys.argv[1:5]
+container=scope+"-gateway"
 blob=pathlib.Path(package).read_bytes()
 sha=hashlib.sha256(blob).hexdigest()
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-def get(path, data=None, kind=None):
+def get(path, data=None, kind=None, allowed_error=None):
     headers={"Origin":base}
     if kind: headers["Content-Type"]=kind
     if isinstance(data, dict): data=json.dumps(data).encode()
     try:
         with opener.open(urllib.request.Request(base+path,data=data,headers=headers),timeout=15) as r:
             return r.status,json.loads(r.read())
-    except urllib.error.HTTPError as e: raise AssertionError((path,e.code,e.read()[:500])) from e
+    except urllib.error.HTTPError as e:
+        if e.code==allowed_error: return e.code,json.loads(e.read())
+        raise AssertionError((path,e.code,e.read()[:500])) from e
 _, r=get('/api/auth/login',{'mode':'admin','username':'admin@cpr.local','password':'smoke-admin-only-8k3p2'},'application/json')
 assert r['data']['role']=='admin'
 assert get('/api/admin/plugins/artifacts/upload/verify',blob,'application/gzip')[0]==200
@@ -71,7 +84,7 @@ t=ext['target']
 prefix=f"/api/admin/plugins/extensions/{t['instanceId']}/{sha}/{t['revision']}/api/api/"
 assert get(prefix+'accounts')[1]=={'accounts':[],'keys':[]}
 # Invalid local account: background handler must run and fail before sending any model request.
-job={'account_id':'synthetic-missing-account','key_id':'synthetic-missing-key','model':'synthetic-model','prompt':'test','job_id':'a'*32}
+job={'account_id':'synthetic-missing-account','key_id':'synthetic-missing-key','model':'synthetic-model','prompt':'test','job_id':'a'*32,'account_name':'Smoke Account','key_name':'Smoke Key'}
 for _ in range(2):
     _, state=get(prefix+'pelican',job,'application/json')
     assert state['state'] in ('queued','running','failed'),state
@@ -81,6 +94,56 @@ while time.monotonic()<end:
     if state['state']=='failed': break
     time.sleep(2)
 assert state['state']=='failed' and state['status']==404 and '账号不存在' in state['error'],state
-print('Official Docker: package installed, management polling and maintenance callback confirmed, no model requests sent.')
+history=get(prefix+'history')[1]
+assert history['total']==1 and history['records'][0]['account_name']=='Smoke Account' and history['records'][0]['key_name']=='Smoke Key',history
+record=get(prefix+'history-detail',{'id':job['job_id']},'application/json')[1]['record']
+assert record['model']=='synthetic-model' and record['prompt']=='test' and record['status']==404,record
+# A second evaluation fails authorization before dispatch; verifies that
+# deleting one record doesn't clear unrelated history.
+second=dict(job,job_id='b'*32,model='second-model',account_name='Second Account')
+second.pop('prompt')
+assert get(prefix+'fingerprint',second,'application/json',allowed_error=404)[0]==404
+assert get(prefix+'history')[1]['total']==2
+# Check that records are actually in the mounted data volume.
+for id in (job['job_id'],second['job_id']):
+    subprocess.run(['docker','exec',container,'test','-f','/app/.runtime/data/nnn149-model-check/history/'+id+'.json'],check=True)
+
+def recreate():
+    global base,prefix
+    subprocess.run(['docker','rm','-f',container],check=True,stdout=subprocess.DEVNULL)
+    subprocess.run(['bash',work+'/start-gateway.sh',scope,work],check=True)
+    base='http://'+subprocess.check_output(['docker','port',container,'8080/tcp'],text=True).splitlines()[0]
+    for _ in range(90):
+        try:
+            with opener.open(base+'/healthz',timeout=3) as r:
+                if r.status==200: break
+        except Exception: pass
+        time.sleep(1)
+    else: raise AssertionError('Gateway not healthy after container recreation')
+    _, r=get('/api/auth/login',{'mode':'admin','username':'admin@cpr.local','password':'smoke-admin-only-8k3p2'},'application/json')
+    assert r['data']['role']=='admin'
+    for _ in range(45):
+        try:
+            _, r=get('/api/admin/plugins/extensions')
+            items=r['data']
+            if not isinstance(items,list): items=items['items']
+            ext=next((x for x in items if x['target']['artifactSha256']==sha),None)
+            if ext:
+                t=ext['target']
+                prefix=f"/api/admin/plugins/extensions/{t['instanceId']}/{sha}/{t['revision']}/api/api/"
+                return get(prefix+'history')[1]
+        except Exception: pass
+        time.sleep(1)
+    raise AssertionError('Durable history not loaded after gateway container recreation')
+history=recreate()
+assert history['total']==2,history
+record=get(prefix+'history-detail',{'id':job['job_id']},'application/json')[1]['record']
+assert record['status']==404 and record['account_name']=='Smoke Account',record
+assert get(prefix+'history-delete',{'id':job['job_id']},'application/json')[1]=={'deleted':True}
+assert get(prefix+'history')[1]['total']==1
+history=recreate()
+assert history['total']==1 and history['records'][0]['id']==second['job_id'],history
+assert get(prefix+'history-detail',{'id':job['job_id']},'application/json',allowed_error=404)[0]==404
+print('Official Docker: installed; management and maintenance confirmed; history survived container recreation and selective deletion remained durable; no model requests sent.')
 PY
 passed=1

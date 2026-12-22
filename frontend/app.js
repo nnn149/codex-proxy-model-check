@@ -54,7 +54,11 @@ async function ask(path, data) {
   let decoded;
   try { decoded = JSON.parse(typeof response.body === 'string' ? response.body : new TextDecoder().decode(response.body)); }
   catch { throw new Error('插件返回了无效 JSON'); }
-  if (response.status >= 300 || response.status < 200) throw new Error(typeof decoded?.error === 'string' ? decoded.error : (decoded?.error?.message ?? '插件请求失败（HTTP '+response.status+'）'));
+  if (response.status >= 300 || response.status < 200) {
+    const error = new Error(typeof decoded?.error === 'string' ? decoded.error : (decoded?.error?.message ?? '插件请求失败（HTTP '+response.status+'）'));
+    error.status = response.status;
+    throw error;
+  }
   return decoded;
 }
 const by = x => document.getElementById(x);
@@ -67,10 +71,11 @@ function status(message, error = false) {
 function option(select, label, value) {
   const el = document.createElement('option'); el.textContent = label; el.value = value; select.append(el);
 }
+const accountNames = new Map(), keyNames = new Map();
 const selections = [];
 const cards = [];
 const MAX_MODELS = 10;
-let activeCard = null;
+let activeCard = null, activeHistoryId = null;
 function updateButtons() {
   const ready = !!(val('account') && val('key') && selections.length) && !busy;
   by('pelican').disabled = !ready || !prompt().trim();
@@ -138,6 +143,8 @@ function renderResult(kind, input, data) {
   by('preview').removeAttribute('src'); by('preview').hidden = true; currentPreview = null;
   by('result-error').hidden = true;
   by('result-title').textContent = input.model + (kind === 'pelican' ? ' · 鹈鹕动画' : ' · 模型指纹');
+  fact('账号', input.account_name ?? input.account_id);
+  fact('Key', input.key_name);
   fact('请求型号', input.model);
   const reported = data.reported_model ?? data.model;
   if (reported && reported !== input.model) fact('响应型号', reported);
@@ -217,7 +224,7 @@ function updateRow(card, state) {
   tab.replaceChildren(textSpan('row-model',input.model),textSpan('row-kind',kind==='pelican'?'鹈鹕动画':'模型指纹'),status,textSpan('row-summary',summary),textSpan('row-time',formatTime(data?.elapsed_ms)),textSpan('row-action','详情 ›'));
 }
 function showCard(card) {
-  activeCard = card;
+  activeCard = card; activeHistoryId = card.input.job_id ?? null;
   for (const item of cards) item.tab.setAttribute('aria-pressed',String(item === card));
   if (card.data) {
     renderResult(card.kind,card.input,card.data);
@@ -231,14 +238,20 @@ function showCard(card) {
   }
 }
 const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
-async function runPelican(input, report) {
+function newJobId() {
   const bytes = new Uint8Array(16);
   window.crypto.getRandomValues(bytes);
-  const job_id = Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
+  return Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
+}
+async function runPelican(input, report) {
+  const {job_id} = input;
   const deadline = Date.now() + 720_000;
   let state, submitError;
-  try { state = await ask('pelican',{...input,job_id}); }
-  catch (error) { submitError = error; }
+  try { state = await ask('pelican',input); }
+  catch (error) {
+    if (error.status >= 400 && error.status < 500 && ![408,499].includes(error.status)) throw error;
+    submitError = error;
+  }
   for (;;) {
     if (state?.state === 'completed' && state.result) return state.result;
     if (state?.state === 'failed') throw new Error(state.error || '鹈鹕测试失败');
@@ -252,17 +265,153 @@ async function runPelican(input, report) {
     }
   }
 }
+let historyEpoch = 0, historyOffset = 0;
+const HISTORY_PAGE = 50;
+function historyNode(tag, text, className = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function historyTime(value) {
+  if (value == null || value === '') return '时间未知';
+  const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
+  return Number.isNaN(date.getTime()) ? '时间未知' : date.toLocaleString('zh-CN');
+}
+function renderHistory(records) {
+  const container = by('history-records');
+  container.replaceChildren();
+  for (const record of records) {
+    if (typeof record?.id !== 'string') continue;
+    const pelican = record.kind === 'pelican';
+    const state = ({queued:'排队中', running:'进行中', completed:'完成', complete:'完成', failed:'失败', cancelled:'已取消', partial:'样本不足'})[record.state] || '状态未知';
+    const entry = historyNode('article','','history-record');
+    const info = historyNode('div','','history-info');
+    info.append(historyNode('strong', record.model || '未知模型'),
+      historyNode('span', (pelican ? '鹈鹕测试' : '指纹检测') + ' · ' + state, 'tag tag-neutral'));
+    entry.append(info);
+    entry.append(historyNode('p', '账号：'+(record.account_name || record.account_id || '未知账号')+
+      ' · Key：'+(record.key_name || '未命名 Key')+' · '+historyTime(record.created_at),'field-note'));
+    if (Number.isFinite(record.result?.elapsed_ms)) entry.append(historyNode('p','耗时 '+record.result.elapsed_ms+' ms','field-note'));
+    if (record.error) {
+      entry.append(historyNode('p', (record.status ? 'HTTP '+record.status+' · ' : '') + record.error,'result-error'));
+    }
+    const result = record.result;
+    if (result && typeof result === 'object') {
+      if (pelican && ['completed','complete'].includes(record.state)) {
+        const raw = historyNode('details','');
+        const promptText = historyNode('p','','field-note');
+        const content = historyNode('pre','');
+        raw.append(historyNode('summary','查看提示词与原始 HTML'),promptText,content);
+        let loaded = false, loading = false;
+        raw.addEventListener('toggle', async () => {
+          if (!raw.open || loaded || loading) return;
+          loading = true; content.textContent = '正在加载…';
+          try {
+            const response = typeof result.html === 'string' ? {record} : await ask('history-detail',{id:record.id});
+            if (typeof response?.record?.prompt === 'string') promptText.textContent = '提示词：'+response.record.prompt;
+            const html = response?.record?.result?.html;
+            content.textContent = typeof html === 'string' && html ? html : '没有保存 HTML 正文';
+            loaded = true;
+          } catch (error) { content.textContent = '无法读取详情：'+error.message; }
+          finally { loading = false; }
+        });
+        entry.append(raw);
+      }
+      if (!pelican) {
+        const prediction = typeof result.prediction === 'string' ? result.prediction : result.prediction?.model;
+        const candidates = Array.isArray(result.candidates) ? result.candidates.slice(0,3).map(c=>c?.model).filter(Boolean) : [];
+        const facts = [result.valid_samples != null ? '有效样本 '+result.valid_samples+' / 3' : '',
+          prediction ? '最相似：'+prediction : '',
+          candidates.length ? '候选：'+candidates.join('、') : '',
+          result.data_status === 'cached' ? '使用本地指纹库缓存' : ''].filter(Boolean);
+        if (facts.length) entry.append(historyNode('p',facts.join(' · ')));
+      }
+    }
+    if (!['queued','running'].includes(record.state)) {
+      const controls = historyNode('div','','actions');
+      const button = historyNode('button','删除','secondary');
+      const confirm = historyNode('button','确认删除','secondary');
+      const cancel = historyNode('button','取消','secondary');
+      for (const item of [button, confirm, cancel]) item.type = 'button';
+      confirm.hidden = cancel.hidden = true;
+      button.addEventListener('click', () => { button.hidden=true; confirm.hidden=cancel.hidden=false; confirm.focus(); });
+      cancel.addEventListener('click', () => { button.hidden=false; confirm.hidden=cancel.hidden=true; button.focus(); });
+      confirm.addEventListener('click', async () => {
+        confirm.disabled=cancel.disabled=true;
+        try {
+          const reply = await ask('history-delete',{id:record.id});
+          if (reply?.deleted !== true) throw new Error('服务器未确认删除');
+          entry.remove();
+          const index = cards.findIndex(card => card.input.job_id === record.id);
+          if (index >= 0) cards.splice(index,1)[0].tab.remove();
+          if (activeHistoryId === record.id) {
+            activeCard = null; activeHistoryId = null;
+            by('result').hidden = true; by('source').textContent = '';
+            by('preview').removeAttribute('src'); currentPreview = null;
+          }
+          refreshHistory();
+          await fetchHistory();
+        } catch (error) {
+          by('history-status').textContent = '无法删除记录：'+error.message;
+          confirm.disabled=cancel.disabled=false;
+        }
+      });
+      if (result && typeof result === 'object') {
+        const detail = historyNode('button','查看完整结果','secondary');
+        detail.type = 'button';
+        detail.addEventListener('click', async () => {
+          detail.disabled = true;
+          try {
+            const response = await ask('history-detail',{id:record.id});
+            const full = response?.record;
+            if (!full?.result) throw new Error('结果未保存或已删除');
+            activeCard = null; activeHistoryId = record.id;
+            for (const item of cards) item.tab.setAttribute('aria-pressed','false');
+            renderResult(full.kind,{model:full.model,account_id:full.account_id,account_name:full.account_name,key_name:full.key_name,prompt:full.prompt},full.result);
+            by('result').scrollIntoView?.({behavior:'smooth',block:'start'});
+          } catch (error) { by('history-status').textContent='无法读取详情：'+error.message; }
+          finally { detail.disabled=false; }
+        });
+        controls.append(detail);
+      }
+      controls.append(button,confirm,cancel);
+      entry.append(controls);
+    }
+    container.append(entry);
+  }
+}
+async function fetchHistory(offset = historyOffset) {
+  const epoch = ++historyEpoch;
+  try {
+    const data = offset ? await ask('history-page',{offset}) : await ask('history');
+    if (epoch !== historyEpoch) return;
+    if (!Array.isArray(data?.records)) throw new Error('记录格式无效');
+    const total = Number.isSafeInteger(data.total) ? data.total : data.records.length;
+    if (offset && !data.records.length) { await fetchHistory(Math.max(0,offset-HISTORY_PAGE)); return; }
+    historyOffset = offset;
+    renderHistory(data.records);
+    by('history-pages').hidden = total <= HISTORY_PAGE;
+    by('history-prev').disabled = offset === 0;
+    by('history-next').disabled = offset+data.records.length >= total;
+    by('history-status').textContent = total ? '共 '+total+' 条，显示第 '+(offset+1)+'–'+(offset+data.records.length)+' 条（最新在前）' : '暂无历史记录';
+  } catch (error) {
+    if (epoch === historyEpoch) by('history-status').textContent = '无法读取历史：'+error.message;
+  }
+}
 async function run(kind, chosenPrompt = prompt()) {
   if (busy || !val('account') || !val('key') || !selections.length) return;
   if (kind === 'pelican' && !chosenPrompt?.trim()) return;
   const models = [...selections];
   const targeting = {account_id:val('account'),key_id:val('key')};
+  if (accountNames.has(targeting.account_id)) targeting.account_name = accountNames.get(targeting.account_id);
+  if (keyNames.has(targeting.key_id)) targeting.key_name = keyNames.get(targeting.key_id);
   if (kind === 'pelican') lastPrompt = chosenPrompt;
   busy = true; updateButtons();
   let completed = 0, failed = false;
   try {
     for (const [index,model] of models.entries()) {
-      const input = {...targeting,model,...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
+      const input = {...targeting,model,job_id:newJobId(),...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
       const tab = document.createElement('button'); tab.type = 'button';
       const card = {tab,kind,input};
       updateRow(card,'running');
@@ -288,6 +437,8 @@ async function run(kind, chosenPrompt = prompt()) {
         if (activeCard === card) showCard(card);
         status(`${model}：${card.error}（剩余模型未发送请求）`,true);
         failed = true; break;
+      } finally {
+        void fetchHistory(0);
       }
     }
     if (!failed) status(`测试完成（${completed} / ${models.length}）。`);
@@ -302,6 +453,10 @@ function showPreview() {
 }
 async function start() {
   by('prompt').value = DEFAULT_PROMPT;
+  by('history-refresh').addEventListener('click', () => void fetchHistory());
+  by('history-prev').addEventListener('click', () => void fetchHistory(Math.max(0,historyOffset-HISTORY_PAGE)));
+  by('history-next').addEventListener('click', () => void fetchHistory(historyOffset+HISTORY_PAGE));
+  void fetchHistory();
   by('prompt').addEventListener('input',updateButtons);
   by('model').addEventListener('keydown',event => { if (event.key === 'Enter') { event.preventDefault(); addModel(val('model')); } });
   by('add-model').addEventListener('click',() => addModel(val('model')));
@@ -339,8 +494,14 @@ async function start() {
   updateButtons();
   try {
     const opts = await ask('accounts');
-    for (const a of opts.accounts ?? []) if (a.enabled !== false) option(by('account'),a.name + (a.provider ? ' · '+a.provider : ''),a.id);
-    for (const k of opts.keys ?? []) option(by('key'),k.name,k.id);
+    for (const a of opts.accounts ?? []) if (a.enabled !== false) {
+      if (typeof a.name === 'string' && a.name) accountNames.set(a.id,a.name);
+      option(by('account'),a.name + (a.provider ? ' · '+a.provider : ''),a.id);
+    }
+    for (const k of opts.keys ?? []) {
+      if (typeof k.name === 'string' && k.name) keyNames.set(k.id,k.name);
+      option(by('key'),k.name,k.id);
+    }
     if (!val('account') || !val('key')) status('没有找到启用的账号或可用的测试 Key。',true);
     await catalog();
   } catch (error) { status(error.message,true); }

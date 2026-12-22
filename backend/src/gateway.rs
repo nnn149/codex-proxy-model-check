@@ -301,6 +301,7 @@ mod tests {
             account_id: "a".into(),
             model: "m".into(),
             prompt: None,
+            job_id: None,
         };
         let b = RunInput {
             account_id: "b".into(),

@@ -67,23 +67,56 @@ function status(message, error = false) {
 function option(select, label, value) {
   const el = document.createElement('option'); el.textContent = label; el.value = value; select.append(el);
 }
+const selections = [];
+const cards = [];
+const MAX_MODELS = 10;
+let activeCard = null;
 function updateButtons() {
-  const ready = !!(val('account') && val('key') && val('model').trim()) && !busy;
+  const ready = !!(val('account') && val('key') && selections.length) && !busy;
   by('pelican').disabled = !ready || !prompt().trim();
   by('fingerprint').disabled = !ready;
   by('rerun').disabled = !ready;
   by('rerun').hidden = lastPrompt === null;
   by('target').disabled = busy;
+  by('reset').disabled = busy;
+  by('prompt').disabled = busy;
+  by('model-count').textContent = `已选 ${selections.length} / ${MAX_MODELS}，按选择顺序测试`;
+  by('pelican').textContent = `运行鹈鹕测试（${selections.length} 个请求）`;
+  by('fingerprint').textContent = `运行指纹检测（最多 ${selections.length * 3} 个请求）`;
+}
+function renderSelections() {
+  by('selected-models').replaceChildren();
+  for (const model of selections) {
+    const chip = document.createElement('button');
+    chip.type = 'button'; chip.textContent = model + ' ×';
+    chip.setAttribute('aria-label','移除 ' + model);
+    chip.addEventListener('click', () => {
+      if (busy) return;
+      selections.splice(selections.indexOf(model),1); renderSelections();
+    });
+    by('selected-models').append(chip);
+  }
+  updateButtons();
+}
+function addModel(value) {
+  const model = value.trim();
+  if (!model || selections.includes(model) || busy) return;
+  if (selections.length >= MAX_MODELS) { status('一次最多选择 10 个模型。',true); return; }
+  selections.push(model);
+  by('model').value = '';
+  status('');
+  renderSelections();
 }
 async function catalog() {
   const epoch = ++catalogEpoch;
-  by('models').replaceChildren();
+  by('model-catalog').replaceChildren();
+  option(by('model-catalog'), '请选择目录中的模型', '');
   if (!val('key')) return;
   by('catalog-note').textContent = '正在读取模型目录…';
   try {
     const result = await ask('models',{key_id:val('key')});
     if (epoch !== catalogEpoch) return;
-    for (const model of result.models ?? []) if (typeof model.id === 'string') option(by('models'), model.id, model.id);
+    for (const model of result.models ?? []) if (typeof model.id === 'string') option(by('model-catalog'), model.id, model.id);
     by('catalog-note').textContent = '也可以手动输入该 Key 授权使用的模型 ID。';
   } catch {
     if (epoch === catalogEpoch) by('catalog-note').textContent = '无法读取模型目录，可以手动输入模型 ID。';
@@ -102,7 +135,8 @@ function renderResult(kind, input, data) {
   by('summary').replaceChildren(); by('candidates').replaceChildren();
   by('preview-wrap').hidden = true; by('candidates').hidden = true;
   by('preview').removeAttribute('src'); by('preview').hidden = true; currentPreview = null;
-  by('result-title').textContent = kind === 'pelican' ? '鹈鹕动画结果' : '模型指纹结果';
+  by('result-error').hidden = true;
+  by('result-title').textContent = input.model + (kind === 'pelican' ? ' · 鹈鹕动画' : ' · 模型指纹');
   fact('请求型号', input.model);
   const reported = data.reported_model ?? data.model;
   if (reported && reported !== input.model) fact('响应型号', reported);
@@ -146,23 +180,80 @@ function renderResult(kind, input, data) {
   by('result').hidden = false;
   by('result-title').focus();
 }
+function showCard(card) {
+  activeCard = card;
+  for (const item of cards) item.tab.setAttribute('aria-pressed',String(item === card));
+  if (card.data) {
+    renderResult(card.kind,card.input,card.data);
+  } else {
+    by('summary').replaceChildren(); by('candidates').hidden = true;
+    by('preview-wrap').hidden = true; by('preview').removeAttribute('src');
+    by('source').textContent = ''; currentPreview = null;
+    by('result-title').textContent = card.input.model;
+    by('result-error').textContent = card.error || '等待执行';
+    by('result-error').hidden = false; by('result').hidden = false;
+  }
+}
+const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+async function runPelican(input, report) {
+  const bytes = new Uint8Array(16);
+  window.crypto.getRandomValues(bytes);
+  const job_id = Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
+  const deadline = Date.now() + 720_000;
+  let state, submitError;
+  try { state = await ask('pelican',{...input,job_id}); }
+  catch (error) { submitError = error; }
+  for (;;) {
+    if (state?.state === 'completed' && state.result) return state.result;
+    if (state?.state === 'failed') throw new Error(state.error || '鹈鹕测试失败');
+    if (state && !['queued','running'].includes(state.state)) throw new Error('后台状态无效，请先检查调用记录。');
+    if (Date.now() >= deadline) throw new Error('等待已超时，请先检查调用记录，不要直接重试。');
+    report(state?.state === 'running' ? '正在生成动画（最长 10 分钟）' : '等待后台开始');
+    if (state) await wait(2000);
+    try { state = await ask('pelican-status',{job_id}); }
+    catch (error) {
+      throw new Error((submitError?.message || error.message) + '。请先查看调用记录，不要直接重试。');
+    }
+  }
+}
 async function run(kind, chosenPrompt = prompt()) {
-  if (busy) return;
-  const input = {account_id:val('account'),key_id:val('key'),model:val('model').trim()};
-  if (!input.account_id || !input.key_id || !input.model) return;
-  if (kind === 'pelican') {
-    if (!chosenPrompt?.trim()) return;
-    input.prompt = chosenPrompt; lastPrompt = chosenPrompt;
-  }
-  busy = true; by('result').hidden = true; updateButtons(); status('正在测试…');
+  if (busy || !val('account') || !val('key') || !selections.length) return;
+  if (kind === 'pelican' && !chosenPrompt?.trim()) return;
+  const models = [...selections];
+  const targeting = {account_id:val('account'),key_id:val('key')};
+  if (kind === 'pelican') lastPrompt = chosenPrompt;
+  busy = true; updateButtons();
+  let completed = 0, failed = false;
   try {
-    renderResult(kind, input, await ask(kind, input));
-    status('测试完成。');
-  } catch (error) {
-    status(error.message || '测试失败',true);
-  } finally {
-    busy = false; updateButtons();
-  }
+    for (const [index,model] of models.entries()) {
+      const input = {...targeting,model,...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
+      const tab = document.createElement('button'); tab.type = 'button';
+      const card = {tab,kind,input};
+      tab.textContent = model + ' · 运行中';
+      tab.addEventListener('click', () => showCard(card));
+      cards.push(card); by('result-tabs').append(tab); showCard(card);
+      if (cards.length > 30) cards.shift().tab.remove();
+      const progress = text => status(`${index+1} / ${models.length} · ${model} · ${text}`);
+      progress('正在测试');
+      try {
+        card.data = kind === 'pelican' ? await runPelican(input,progress) : await ask(kind,input);
+        tab.textContent = model + ' · 完成';
+        if (activeCard === card) showCard(card);
+        if (kind === 'fingerprint' && (card.data.sample_errors?.length || Number(card.data.valid_samples) < 3)) {
+          status('检测未取得完整样本。已停止本批次，剩余模型未发送请求。',true);
+          failed = true; break;
+        }
+        completed++;
+      } catch (error) {
+        card.data = null; card.error = error.message || '测试失败';
+        tab.textContent = model + ' · 未完成';
+        if (activeCard === card) showCard(card);
+        status(`${model}：${card.error}（剩余模型未发送请求）`,true);
+        failed = true; break;
+      }
+    }
+    if (!failed) status(`测试完成（${completed} / ${models.length}）。`);
+  } finally { busy = false; updateButtons(); }
 }
 let replayNumber = 0;
 function showPreview() {
@@ -174,9 +265,11 @@ function showPreview() {
 async function start() {
   by('prompt').value = DEFAULT_PROMPT;
   by('prompt').addEventListener('input',updateButtons);
-  by('model').addEventListener('input',updateButtons);
+  by('model').addEventListener('keydown',event => { if (event.key === 'Enter') { event.preventDefault(); addModel(val('model')); } });
+  by('add-model').addEventListener('click',() => addModel(val('model')));
+  by('add-catalog').addEventListener('click',() => addModel(val('model-catalog')));
   by('account').addEventListener('change',updateButtons);
-  by('key').addEventListener('change',() => { by('model').value = ''; updateButtons(); void catalog(); });
+  by('key').addEventListener('change',() => { by('model').value = ''; selections.length = 0; renderSelections(); void catalog(); });
   by('pelican').addEventListener('click',() => void run('pelican'));
   by('fingerprint').addEventListener('click',() => void run('fingerprint'));
   by('reset').addEventListener('click',() => { by('prompt').value = DEFAULT_PROMPT; updateButtons(); });

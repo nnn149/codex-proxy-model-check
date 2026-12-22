@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Local isolated integration test, with empty database and synthetic IDs only.
+set -euo pipefail
+package="$(realpath "$1")"
+work="$(mktemp -d)"
+prefix="cpr-model-check-smoke-$$"
+cleanup() {
+  docker logs "$prefix-gateway" > "$work/gateway.log" 2>&1 || :
+  if [ "${passed:-0}" != 1 ]; then tail -80 "$work/gateway.log" >&2; fi
+  docker rm -f -v "$prefix-gateway" "$prefix-redis" "$prefix-postgres" >/dev/null 2>&1 || :
+  docker network rm "$prefix" >/dev/null 2>&1 || :
+  rm -rf "$work"
+}
+trap cleanup EXIT
+curl -fsSL https://raw.githubusercontent.com/zyycn/codex-proxy-rs/v3.67.0/deploy/config.example.yaml -o "$work/config.example.yaml"
+sed -e "s/\&postgres_password ''/\&postgres_password 'smoke-db-only-9q21p6'/" \
+    -e "s/\&redis_password ''/\&redis_password 'smoke-cache-only-v8p2s'/" \
+    -e "s/default_password: ''/default_password: 'smoke-admin-only-8k3p2'/" \
+    "$work/config.example.yaml" > "$work/config.yaml"
+chmod 644 "$work/config.yaml"
+docker network create "$prefix" >/dev/null
+docker run -d --name "$prefix-postgres" --network "$prefix" --network-alias postgres \
+  -e POSTGRES_USER=codex_proxy -e POSTGRES_DB=codex_proxy -e POSTGRES_PASSWORD=smoke-db-only-9q21p6 \
+  postgres:18-bookworm@sha256:194e55feb2597b1465dbee81cc9fd8d204566cd2eb42c8d22fd6c931a38781b1 >/dev/null
+docker run -d --name "$prefix-redis" --network "$prefix" --network-alias redis \
+  redis:8-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3 \
+  redis-server --save '' --appendonly no --requirepass smoke-cache-only-v8p2s >/dev/null
+for i in {1..90}; do
+  docker exec "$prefix-postgres" pg_isready -h 127.0.0.1 -U codex_proxy -d codex_proxy >/dev/null 2>&1 && break
+  sleep 1
+done
+docker run -d --name "$prefix-gateway" --network "$prefix" --publish 127.0.0.1::8080 \
+  --mount "type=bind,source=$work/config.yaml,target=/app/deploy/config.yaml,readonly" \
+  -e CPR_DATABASE_URL=postgres://codex_proxy@postgres:5432/codex_proxy \
+  -e CPR_REDIS_URL=redis://redis:6379/ -e CPR_SERVER_HOST=0.0.0.0 -e CPR_SERVER_PORT=8080 \
+  -e CPR_WEB_DIST_DIR=/app/web/dist \
+  ghcr.io/zyycn/codex-proxy-rs@sha256:481c86962facb34c4c73a7fcad712777746a901be08b38e02ec516b2e4551c63 >/dev/null
+base="http://$(docker port "$prefix-gateway" 8080/tcp | head -1)"
+for i in {1..90}; do
+  curl -fsS "$base/healthz" >/dev/null 2>&1 && break
+  sleep 1
+done
+python3 - "$base" "$package" <<'PY'
+import hashlib, http.cookiejar, json, pathlib, sys, time, urllib.error, urllib.request
+base, package=sys.argv[1:3]
+blob=pathlib.Path(package).read_bytes()
+sha=hashlib.sha256(blob).hexdigest()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def get(path, data=None, kind=None):
+    headers={"Origin":base}
+    if kind: headers["Content-Type"]=kind
+    if isinstance(data, dict): data=json.dumps(data).encode()
+    try:
+        with opener.open(urllib.request.Request(base+path,data=data,headers=headers),timeout=15) as r:
+            return r.status,json.loads(r.read())
+    except urllib.error.HTTPError as e: raise AssertionError((path,e.code,e.read()[:500])) from e
+_, r=get('/api/auth/login',{'mode':'admin','username':'admin@cpr.local','password':'smoke-admin-only-8k3p2'},'application/json')
+assert r['data']['role']=='admin'
+assert get('/api/admin/plugins/artifacts/upload/verify',blob,'application/gzip')[0]==200
+assert get('/api/admin/plugins/artifacts/upload?sha256='+sha,blob,'application/gzip')[0] in (200,201)
+ext=None
+for _ in range(30):
+    _, r=get('/api/admin/plugins/extensions')
+    items=r['data']
+    if not isinstance(items,list): items=items['items']
+    ext=next((x for x in items if x['target']['artifactSha256']==sha),None)
+    if ext: break
+    time.sleep(1)
+assert ext, 'Plugin management extension did not start'
+t=ext['target']
+prefix=f"/api/admin/plugins/extensions/{t['instanceId']}/{sha}/{t['revision']}/api/api/"
+assert get(prefix+'accounts')[1]=={'accounts':[],'keys':[]}
+# Invalid local account: background handler must run and fail before sending any model request.
+job={'account_id':'synthetic-missing-account','key_id':'synthetic-missing-key','model':'synthetic-model','prompt':'test','job_id':'a'*32}
+for _ in range(2):
+    _, state=get(prefix+'pelican',job,'application/json')
+    assert state['state'] in ('queued','running','failed'),state
+end=time.monotonic()+75
+while time.monotonic()<end:
+    _, state=get(prefix+'pelican-status',{'job_id':job['job_id']},'application/json')
+    if state['state']=='failed': break
+    time.sleep(2)
+assert state['state']=='failed' and state['status']==404 and '账号不存在' in state['error'],state
+print('Official Docker: package installed, management polling and maintenance callback confirmed, no model requests sent.')
+PY
+passed=1

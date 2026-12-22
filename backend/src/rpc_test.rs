@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use super::{MANIFEST, PLUGIN_ID, plugin};
+use super::{MANIFEST, PLUGIN_ID, call_budgets, plugin};
 use gateway_plugin_sdk::Manifest;
 use gateway_plugin_sdk::{
     CallContext, Frame, Handshake, Message, PROTOCOL_VERSION, PluginFault, ResolvedCallBudgets,
@@ -34,9 +34,10 @@ impl Peer {
         let (host, transport) = tokio::io::duplex(PIPE_BUFFER_BYTES * 2);
         let (reader, writer) = tokio::io::split(transport);
         let task = tokio::spawn(async move {
-            let session = PluginSession::accept(reader, writer, SessionConfig::default())
+            let mut session = PluginSession::accept(reader, writer, SessionConfig::default())
                 .await
                 .unwrap();
+            session.set_call_budgets(call_budgets()).unwrap();
             let fixture_cache = tempfile::tempdir().unwrap();
             session
                 .run(plugin(fixture_cache.path().join("test-cache")).unwrap())
@@ -74,14 +75,13 @@ impl Peer {
         peer
     }
 
-    pub async fn call_with(
+    async fn begin_call(
         &mut self,
         method: &str,
         stage: Stage,
         params: Value,
         payload: Vec<u8>,
-        mut callback: impl FnMut(&str, &Value, &[u8]) -> CallbackReply,
-    ) -> Frame {
+    ) -> u64 {
         self.next_id += 1;
         let id = self.next_id * 2 - 1;
         self.send(Frame {
@@ -116,6 +116,18 @@ impl Peer {
             }))
             .await;
         }
+        id
+    }
+
+    pub async fn call_with(
+        &mut self,
+        method: &str,
+        stage: Stage,
+        params: Value,
+        payload: Vec<u8>,
+        mut callback: impl FnMut(&str, &Value, &[u8]) -> CallbackReply,
+    ) -> Frame {
+        let id = self.begin_call(method, stage, params, payload).await;
         loop {
             let frame = self.receive().await;
             match frame.message {
@@ -143,7 +155,7 @@ impl Peer {
                 }
                 Message::Result { id: reply_id, .. } | Message::Error { id: reply_id, .. } => {
                     assert_eq!(reply_id, id);
-                    assert!(self.callbacks.is_empty());
+                    assert!(!self.callbacks.values().any(|parent| *parent == id));
                     assert!(!self.suspended.contains_key(&id));
                     return frame;
                 }
@@ -241,10 +253,43 @@ async fn management_uses_only_selected_account_and_does_not_fallback() {
         {"account_id":"account-b","provider_id":"openai","name":"B","email":null,
          "group_ids":[],"enabled":true,"updated_at_ms":0}
     ],"next_cursor":null});
-    for available in [true, false] {
+    assert_eq!(
+        peer.budgets.budget(Stage::Maintenance),
+        Duration::from_secs(620)
+    );
+    for (available, job_id) in [(true, "a".repeat(32)), (false, "b".repeat(32))] {
         let mut requests = 0;
-        let (status,result)=peer.api("POST","api/pelican",
-            Some(json!({"account_id":"account-a","key_id":"test-key","model":"test-model","prompt":"生成鹈鹕动画"})),
+        let body = json!({"account_id":"account-a","key_id":"test-key","model":"test-model","prompt":"生成鹈鹕动画","job_id":job_id});
+        for _ in 0..2 {
+            let (status, result) = peer
+                .api("POST", "api/pelican", Some(body.clone()), |_, _, _| {
+                    panic!("enqueue must not spend tokens")
+                })
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(result["state"], "queued");
+        }
+        let (status, result) = peer
+            .api(
+                "POST",
+                "api/pelican-status",
+                Some(json!({"job_id":job_id})),
+                |_, _, _| panic!("status is read-only"),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(result["state"], "queued");
+        let (status, _) = peer
+            .api(
+                "POST",
+                "api/fingerprint",
+                Some(json!({"account_id":"account-b","key_id":"test-key","model":"test-model"})),
+                |_, _, _| panic!("concurrent run must be rejected"),
+            )
+            .await;
+        assert_eq!(status, 429);
+
+        let reconcile=peer.call_with("plugin.reconcile", Stage::Maintenance, json!({}), Vec::new(),
             |method,params,input| {
                 match method {
                     "host.data.accounts.list" => Ok((json!({}),serde_json::to_vec(&rows).unwrap())),
@@ -271,13 +316,130 @@ async fn management_uses_only_selected_account_and_does_not_fallback() {
                     _ => panic!("unexpected callback: {method}"),
                 }
             }).await;
+        let _ = self::result(&reconcile);
+        let again = peer
+            .call_with(
+                "plugin.reconcile",
+                Stage::Maintenance,
+                json!({}),
+                Vec::new(),
+                |_, _, _| panic!("maintenance must not replay jobs"),
+            )
+            .await;
+        let _ = self::result(&again);
         assert_eq!(requests, 1);
+        let (status, result) = peer
+            .api(
+                "POST",
+                "api/pelican-status",
+                Some(json!({"job_id":job_id})),
+                |_, _, _| panic!("status must not spend tokens"),
+            )
+            .await;
+        assert_eq!(status, 200);
         if available {
-            assert_eq!(status, 200);
-            assert_eq!(result["html"], "<svg/>");
+            assert_eq!(result["state"], "completed");
+            assert_eq!(result["result"]["html"], "<svg/>");
         } else {
-            assert_eq!(status, 502);
-            assert!(result.get("html").is_none());
+            assert_eq!(result["state"], "failed");
+            assert_eq!(result["status"], 502);
+            assert!(result.get("result").is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn management_status_is_available_while_model_callback_is_pending() {
+    use gateway_plugin_sdk::call::{
+        host::ModelEventBatch,
+        model::{CanonicalEvent, ExecutionEvent, FinishReason},
+    };
+    let mut peer = Peer::start().await;
+    let id = "c".repeat(32);
+    let (_, queued)=peer.api("POST", "api/pelican",Some(json!({"job_id":id,"account_id":"account-a","key_id":"test-key","model":"test-model","prompt":"pelican"})),|_,_,_|panic!("enqueue has no callbacks")).await;
+    assert_eq!(queued["state"], "queued");
+    let parent = peer
+        .begin_call(
+            "plugin.reconcile",
+            Stage::Maintenance,
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let mut pending = None;
+    for _ in 0..3 {
+        let frame = peer.receive().await;
+        let Message::Callback {
+            id: cb,
+            parent_id,
+            method,
+            ..
+        } = frame.message
+        else {
+            panic!("expected callback")
+        };
+        assert_eq!(parent_id, parent);
+        let data = match method.as_str() {
+            "host.data.accounts.list" => {
+                json!({"schema_version":1,"accounts":[{"account_id":"account-a","provider_id":"openai","name":"A","email":null,"group_ids":[],"enabled":true,"updated_at_ms":0}],"next_cursor":null})
+            }
+            "host.data.access.check" => {
+                json!({"schema_version":1,"client_key_id":"test-key","accounts":[{"account_id":"account-a","allowed":true}]})
+            }
+            "host.model.execute" => {
+                pending = Some(cb);
+                break;
+            }
+            _ => panic!("unexpected callback"),
+        };
+        peer.send(Frame {
+            message: Message::Result {
+                id: cb,
+                result: json!({}),
+            },
+            payload: serde_json::to_vec(&data).unwrap(),
+        })
+        .await;
+    }
+    // Management polling must finish while the long callback has not completed.
+    let (_, running) = peer
+        .api(
+            "POST",
+            "api/pelican-status",
+            Some(json!({"job_id":id})),
+            |_, _, _| panic!("status has no side effects"),
+        )
+        .await;
+    assert_eq!(running["state"], "running");
+    let events = vec![
+        ExecutionEvent::canonical(CanonicalEvent::TextDelta {
+            index: 0,
+            text: "<svg/>".into(),
+        }),
+        ExecutionEvent::canonical(CanonicalEvent::Completed {
+            id: "resp".into(),
+            model: None,
+            reason: FinishReason::Stop,
+        }),
+    ];
+    peer.send(Frame {
+        message: Message::Result {
+            id: pending.expect("model callback"),
+            result: json!({"request_id":"test-long","events":2}),
+        },
+        payload: ModelEventBatch { events }.encode().unwrap(),
+    })
+    .await;
+    let frame = peer.receive().await;
+    assert!(matches!(frame.message,Message::Result{id,..} if id==parent));
+    let (_, complete) = peer
+        .api(
+            "POST",
+            "api/pelican-status",
+            Some(json!({"job_id":id})),
+            |_, _, _| panic!("status has no side effects"),
+        )
+        .await;
+    assert_eq!(complete["state"], "completed");
+    assert_eq!(complete["result"]["request_id"], "test-long");
 }

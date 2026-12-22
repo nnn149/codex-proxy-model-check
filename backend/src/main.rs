@@ -1,19 +1,24 @@
 mod fingerprint;
 mod gateway;
+mod pelican;
 #[cfg(test)]
 mod rpc_test;
 
 use gateway_plugin_sdk::{
-    ErrorCode, Manifest, PluginFault,
+    CallBudgets, ErrorCode, Manifest, PluginFault, Stage,
     call::management::{
         ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
         ManagementResponse, ManagementRoute,
     },
-    client::{PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply},
+    client::{Empty, PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply, methods},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use tokio::sync::Semaphore;
 
 const MANIFEST: &[u8] = include_bytes!("../../plugin.json");
@@ -22,7 +27,8 @@ const JSON: &str = "application/json";
 
 struct App {
     bank: Arc<fingerprint::Bank>,
-    runs: Semaphore,
+    runs: Arc<Semaphore>,
+    pelican: Mutex<Option<pelican::Job>>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +45,8 @@ struct RunInput {
     model: String,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default)]
+    job_id: Option<String>,
 }
 
 type ApiResult<T> = Result<T, (u16, String)>;
@@ -71,6 +79,7 @@ fn registration() -> ManagementRegistration {
             ("GET", "accounts"),
             ("POST", "models"),
             ("POST", "pelican"),
+            ("POST", "pelican-status"),
             ("POST", "fingerprint"),
         ]
         .into_iter()
@@ -132,7 +141,9 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> ApiResult<Valu
             identifier(&body.key_id)?;
             gateway::models(&call.host, body.key_id).await
         }
-        ("POST", "api/pelican") | ("POST", "api/fingerprint") => {
+        ("POST", "api/pelican") => pelican::enqueue(&app, decode(call)?),
+        ("POST", "api/pelican-status") => pelican::status(&app, decode(call)?),
+        ("POST", "api/fingerprint") => {
             let body: RunInput = decode(call)?;
             identifier(&body.key_id)?;
             identifier(&body.account_id)?;
@@ -143,19 +154,7 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> ApiResult<Valu
                 .map_err(|_| api_error(429, "已有一轮评测进行中"))?;
             let start = Instant::now();
             let provider = gateway::authorize_target(&call.host, &body).await?;
-            if call.request.path == "api/pelican" {
-                let prompt = body
-                    .prompt
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty() && s.len() <= 16_000)
-                    .ok_or_else(|| api_error(400, "请输入不超过 16 KB 的提示词"))?;
-                let result = gateway::generate(&call.host, &body, &provider, prompt, 8192).await?;
-                return Ok(
-                    json!({"html":result.text, "model":body.model, "reported_model":result.model,
-                    "request_id":result.request_id, "usage":result.usage, "elapsed_ms":start.elapsed().as_millis()}),
-                );
-            }
-            if body.prompt.is_some() {
+            if body.prompt.is_some() || body.job_id.is_some() {
                 return Err(api_error(400, "指纹采样使用标准挑战，不能自定义提示词"));
             }
             let bank = Arc::clone(&app.bank);
@@ -214,7 +213,7 @@ fn cache_file() -> PathBuf {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let session = PluginSession::accept(
+    let mut session = PluginSession::accept(
         tokio::io::stdin(),
         tokio::io::stdout(),
         SessionConfig::default(),
@@ -226,8 +225,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("插件握手不匹配".into());
     }
+    session.set_call_budgets(call_budgets())?;
     session.run(plugin(cache_file())?).await?;
     Ok(())
+}
+
+fn call_budgets() -> CallBudgets {
+    CallBudgets::from([(Stage::Maintenance, 620_000)])
 }
 
 fn plugin(
@@ -235,9 +239,18 @@ fn plugin(
 ) -> Result<gateway_plugin_sdk::client::ComposedPlugin, gateway_plugin_sdk::client::AuthorError> {
     let app = Arc::new(App {
         bank: Arc::new(fingerprint::Bank::new(cache)),
-        runs: Semaphore::new(1),
+        runs: Arc::new(Semaphore::new(1)),
+        pelican: Mutex::new(None),
     });
+    let worker = Arc::clone(&app);
     PluginBuilder::from_json(MANIFEST)?
         .management(registration(), move |call| handle(Arc::clone(&app), call))?
+        .on(methods::RECONCILE, move |call: TypedCall<Empty>| {
+            let app = Arc::clone(&worker);
+            async move {
+                pelican::reconcile(app, &call.host).await;
+                Ok(TypedReply::new(Empty {}))
+            }
+        })?
         .build()
 }

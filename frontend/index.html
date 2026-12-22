@@ -6,29 +6,34 @@
 </head>
 <body>
 <main>
-<header><h1>模型评测</h1><p>在已授权的账号上手动运行鹈鹕动画测试或模型指纹检测。请求会计入上游用量。</p></header>
+<header class="hero"><span class="eyebrow">MODEL CHECK / 评测工作台</span><h1>模型评测</h1><p>在已授权的账号上手动运行鹈鹕动画测试或模型指纹检测。请求会计入上游用量。</p></header>
 <fieldset id="target"><legend>测试目标</legend>
 <div class="row">
 <label>账号<select id="account" required></select></label>
 <label>测试 Key<select id="key" required></select></label>
-<label>模型<input id="model" list="models" autocomplete="off" maxlength="256" placeholder="选择或输入模型 ID" required><datalist id="models"></datalist></label>
 </div>
+<div class="model-picker"><label for="model-catalog">添加模型</label>
+<div class="picker-row"><select id="model-catalog" aria-label="模型目录"></select><button id="add-catalog" type="button">添加所选</button></div>
+<div class="picker-row"><input id="model" autocomplete="off" maxlength="256" aria-label="自定义模型 ID" placeholder="或手动输入模型 ID"><button id="add-model" type="button">添加</button></div>
+<div id="selected-models" class="chips" aria-label="已选模型"></div>
+<p id="model-count" class="muted" aria-live="polite"></p></div>
 <p id="catalog-note" role="status"></p>
 </fieldset>
-<section>
-<h2>鹈鹕动画测试</h2>
+<div class="mode-grid"><section>
+<span class="eyebrow">01 / 视觉测试</span><h2>鹈鹕动画测试</h2>
 <label for="prompt">提示词</label>
 <textarea id="prompt" rows="4" maxlength="12000"></textarea>
 <div class="actions"><button id="pelican" type="button">运行鹈鹕测试（1 个请求）</button><button id="reset" type="button">恢复默认</button><button id="rerun" type="button" hidden>按上次提示词重跑</button></div>
 </section>
 <section>
-<h2>模型指纹检测</h2>
+<span class="eyebrow">02 / 行为比对</span><h2>模型指纹检测</h2>
 <p>与已知模型的指纹比对，结果不证明模型身份。每轮最多采集 3 个样本。</p>
 <button id="fingerprint" type="button">运行指纹检测（最多 3 个请求）</button>
-</section>
+</section></div>
 <output id="status" role="status" aria-live="polite"></output>
+<nav id="result-tabs" aria-label="按模型查看结果" class="chips"></nav>
 <section id="result" hidden><h2 id="result-title" tabindex="-1">测试结果</h2>
-<dl id="summary"></dl>
+<p id="result-error" class="result-error" hidden></p><dl id="summary"></dl>
 <ol id="candidates" hidden></ol>
 <div id="preview-wrap" hidden><p id="preview-warning"></p>
 <img id="preview" alt="安全的鹈鹕 SVG 动画预览" hidden>

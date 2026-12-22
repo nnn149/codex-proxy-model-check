@@ -42,6 +42,15 @@ jobs:
               cd dist
               sha256sum -c nnn149.model-check-0.1.5-x86_64-unknown-linux-gnu.tar.gz.sha256
             '
+      - name: Install a pinned headless browser for CI verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/model-check-browser"
+          npx --yes playwright@1.58.2 install --with-deps --only-shell chromium
+          browser=$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome-headless-shell -print -quit)
+          test -x "$browser"
+          printf 'CHROME_BIN=%s\n' "$browser" >> "$GITHUB_ENV"
       - name: Smoke test in official Codex Proxy Docker
         run: bash scripts/smoke-docker-0.1.5.sh dist/nnn149.model-check-0.1.5-x86_64-unknown-linux-gnu.tar.gz
       - name: Publish the Linux x86_64 asset

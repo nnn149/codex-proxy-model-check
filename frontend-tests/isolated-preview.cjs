@@ -12,12 +12,13 @@ async function main(){
   assert(chrome,'Chrome required for full HTML sandbox verification');
   assert(typeof WebSocket==='function','Node 22+ WebSocket required');
   const profile=fs.mkdtempSync(path.join(os.tmpdir(),'cpr-preview-chrome-'));
-  const proc=spawn(chrome,['--headless','--no-sandbox','--disable-dev-shm-usage','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore'});
+  const proc=spawn(chrome,['--headless','--no-sandbox','--disable-dev-shm-usage','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
+  let startupLog=''; proc.stderr.on('data',chunk=>{startupLog=(startupLog+chunk.toString()).slice(-4000);});
   let ws,devtools;
   try{
     const file=path.join(profile,'DevToolsActivePort');
-    for(let i=0;i<150&&!fs.existsSync(file);i++) await pause(100);
-    assert(fs.existsSync(file),'Chrome DevTools failed to initialize');
+    for(let i=0;i<300&&!fs.existsSync(file)&&proc.exitCode===null;i++) await pause(100);
+    assert(fs.existsSync(file),'Chrome DevTools failed to initialize: '+startupLog);
     const port=fs.readFileSync(file,'utf8').split('\n')[0];
     const list=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
     ws=new WebSocket(list.find(t=>t.type==='page').webSocketDebuggerUrl);

@@ -1,0 +1,34 @@
+# Codex Proxy Model Check
+
+Codex Proxy RS 管理页插件。手动选择一个现有账号、一个获准访问该账号的 Client Key 和模型，运行鹈鹕动画测试或 Dubias 模型指纹评分。插件本身不创建 Key、不更改账号或调度配置、不运行定时或批量测试。模型调用会产生真实用量。
+
+## 使用
+
+1. 使用支持管理扩展 v2、账号数据和指定账号模型回调的 Codex Proxy RS。构建目标基于官方 Workbench 对应的 SDK 提交 `8c8618aa0f841638262262e3338c115bc075f125`；清单声明 `>=3.33.0, <4.0.0`。实际启用前请在你的宿主版本验证。
+2. 在插件管理中上传对应操作系统/架构的 `.tar.gz`，核对来源、版本和 SHA-256。宿主以完整信任模式运行插件，不提供进程权限隔离。发布 GitHub Release 并附上匹配平台的安装包后，也可以在「安装 → GitHub」输入 `owner/repo`；只有源码的仓库不能用于安装。
+3. 打开「模型评测」，选择已启用账号和授权 Key。建议在测试环境使用有预算上限的专用 Key；插件不会创建或改写 Key。
+4. 「鹈鹕测试」发送一次请求，提示词可编辑、重置和按上次提示词重跑。可以直接查看从 HTML 提取的安全 SVG 动画（内嵌 SVG/SMIL 和支持的 CSS 动画）。当前宿主禁止插件内嵌 HTML 页面，故不会执行模型给出的 JS，也不加载外部资源；可以查看、复制原始 HTML。原始源码不可信，请不要直接打开执行。
+5. 「指纹检测」最多发出三条采样请求；每次开测前先查 Dubias 官方参考库版本。整轮使用同一份校验过的参考库。更新失败时如有缓存则标记缓存并沿用记录中的版本，否则本轮不会发送采样。相似度是库内排名，不证明模型身份；样本不足时标记不确定。
+
+插件只把本轮评测提示词交给宿主模型执行，不读取账号明文凭据，不向 Dubias 提交样本或账号信息。访问 Dubias 仅用于下载公开参考库。插件使用服务用户的 `$XDG_CACHE_HOME/codex-proxy-model-check/`（未设置时默认 `~/.cache`，无 HOME 时使用工作目录）保存校验后的候选数据。首版结果仅显示在当前会话页面，未实现跨重启持久历史。
+
+## Linux x86_64 兼容性
+
+- 使用 `v0.1.1` 或更新版本。之前编译的 `0.1.0` Linux 包依赖 glibc 2.38，不能在 [Codex Proxy RS v3.67.0 的 Debian 12（Bookworm）官方 Docker 镜像](https://github.com/zyycn/codex-proxy-rs/blob/v3.67.0/deploy/Dockerfile#L37-L47)启动。
+- 为该镜像发布 Linux x86_64 安装包时，请在 Debian 12 基线上编译，或明确用其 sysroot 交叉链接。用 `readelf --version-info` 确认没有高于 `GLIBC_2.36` 的依赖，并在目标网关验证安装、插件启动和管理桥。
+
+## 编译与测试
+
+- 工具链：Rust 1.99.1；宿主 SDK 和 Dubias SDK 都在 Cargo 文件中固定。
+- 后端：`cargo test --locked --manifest-path backend/Cargo.toml`
+- 前端：`node --check frontend/app.js` 和 `node frontend-tests/smoke.cjs`。前端测试使用 `frontend-tests/` 中的模拟宿主，不接触真实账号。
+- 打包：按[官方 CLI 文档](https://github.com/zyycn/codex-proxy-rs/blob/8c8618aa0f841638262262e3338c115bc075f125/backend/apps/plugin-cli/README.md)安装同一提交的 `cpr-plugin`，运行 `./scripts/package.sh`。将对应架构的包上传到测试网关。
+- 账号隔离验收：在测试网关准备两个可区分的授权模拟账号。选择 A，宿主日志应只出现 A；让 A 不可用后重跑，不能走 B。插件 RPC 测试验证了请求只携带 A 且不会发出第二个请求；这不替代宿主部署联调。
+
+## 实现边界
+
+管理桥和 Rust SDK 走宿主授权、账号选择、并发、限额和计费；同时指定 Provider 和账号 ID。插件不模拟官方客户端指纹，不导出令牌，也不绕过上游限制。只发送标准模型推理请求，遇到权限、限流和超时按失败处理。后台不会自动对真实账号发测试请求。
+
+许可证：Apache-2.0。宿主 SDK 示例、RPC 测试示例来自 [Codex Proxy Plugins](https://github.com/zyycn/codex-proxy-plugins)（Apache-2.0）；评分使用 [Dubias](https://github.com/Ikaleio/dubias) Rust SDK（MIT），参考数据按运行时下载，不随安装包分发。鹈鹕动画源自 [Simon Willison 的鹈鹕基准](https://github.com/simonw/pelican-bicycle)。
+
+运行时仅需允许插件主机经 HTTPS 读取 `lm.ikale.io` 的公开参考数据。若生产环境统一走代理，请确保该进程使用可用的 HTTP(S) 代理和正确的系统 CA；本插件不会关闭证书验证。

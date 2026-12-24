@@ -16,7 +16,7 @@ class Preview(SimpleHTTPRequestHandler):
             self.serve(html.encode(), "text/html; charset=utf-8")
         elif path == "/mock.js":
             self.serve(MOCK.read_bytes(), "text/javascript")
-        elif path in ("/app.js", "/app.css"):
+        elif path in ("/app.js", "/app.css", "/full-preview.js"):
             self.serve((ROOT / path[1:]).read_bytes(), "text/javascript" if path.endswith("js") else "text/css")
         else:
             self.send_error(404)

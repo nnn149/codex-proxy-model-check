@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "codex-proxy-model-check"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gateway-plugin-sdk",
  "lmfpd",

@@ -183,3 +183,20 @@ summary{cursor:pointer;color:var(--primary-text);font-weight:650}
 .full-html-link-panel h3{margin:0 0 8px;font-size:1rem}
 .full-html-link-panel p{color:var(--muted);margin:8px 0;line-height:1.6}
 .full-html-link-panel input{width:100%;box-sizing:border-box;margin:8px 0 12px}
+
+/* Compare accounts under the same model and Key. */
+.account-picker{min-width:0}
+.account-picker .selected-head>label{margin:0}
+.picker-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.account-list{margin-top:8px;max-height:196px;overflow:auto;display:grid;gap:4px;padding:4px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--card)}
+.account-choice{margin:0;display:flex;align-items:center;gap:9px;padding:7px 9px;min-width:0;border-radius:var(--control-radius);cursor:pointer;font-weight:550}
+.account-choice:hover{background:var(--row-hover)}
+.account-choice[data-selected=true]{background:var(--primary-container);color:var(--primary-on-container)}
+.account-choice input[type=checkbox]{appearance:auto;width:17px;height:17px;min-height:0;flex:none;padding:0;margin:0;accent-color:var(--primary);cursor:pointer;box-shadow:none}
+.account-choice input:disabled{cursor:not-allowed}
+.account-choice-name{min-width:0;overflow-wrap:anywhere}
+.account-choice-provider{display:inline-block;color:var(--muted);font-size:.79rem;margin-left:8px;font-weight:400}
+.account-empty{padding:10px;color:var(--muted);font-size:.85rem;text-align:center}
+.selected-model{margin-top:6px;font-weight:650;overflow-wrap:anywhere;color:var(--text)}
+.result-row{grid-template-columns:minmax(0,1.6fr) minmax(0,1.45fr) minmax(0,.65fr) minmax(0,1.4fr) minmax(0,.7fr) minmax(0,.55fr)}
+@media(max-width:530px){.result-row{grid-template-columns:minmax(0,1fr) auto}.row-account{grid-column:1;grid-row:1}.row-model{grid-column:1;grid-row:2}.row-kind{grid-column:auto;grid-row:auto}.picker-actions button{white-space:normal}}

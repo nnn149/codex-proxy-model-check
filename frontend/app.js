@@ -29,13 +29,18 @@ function status(message, error = false) {
 function option(select, label, value) {
   const el = document.createElement('option'); el.textContent = label; el.value = value; select.append(el);
 }
-const accountNames = new Map(), keyNames = new Map();
-const selections = [];
+const accounts = new Map(), keyNames = new Map();
+const selectedAccounts = new Set();
 const cards = [];
-const MAX_MODELS = 10;
+const MAX_ACCOUNTS = 10;
 let activeCard = null, activeHistoryId = null;
+const selectedModel = () => val('model').trim() || val('model-catalog');
+const matchingAccounts = () => {
+  const query = val('account-search').trim().toLocaleLowerCase();
+  return [...accounts.values()].filter(a => (a.name+' '+(a.provider || '')).toLocaleLowerCase().includes(query));
+};
 function updateButtons() {
-  const ready = !!(val('account') && val('key') && selections.length) && !busy;
+  const ready = !!(selectedAccounts.size && val('key') && selectedModel()) && !busy;
   by('pelican').disabled = !ready || !prompt().trim();
   by('fingerprint').disabled = !ready;
   by('rerun').disabled = !ready;
@@ -43,48 +48,59 @@ function updateButtons() {
   by('target').disabled = busy;
   by('reset').disabled = busy;
   by('prompt').disabled = busy;
-  by('model-count').textContent = `已选 ${selections.length} / ${MAX_MODELS}`;
-  by('pelican').textContent = `运行鹈鹕 · ${selections.length} 个请求`;
-  by('fingerprint').textContent = `运行指纹 · 最多 ${selections.length * 3} 个请求`;
-}
-function renderSelections() {
-  by('selected-models').replaceChildren();
-  by('selection-empty').hidden = selections.length > 0;
-  for (const model of selections) {
-    const chip = document.createElement('button');
-    chip.type = 'button'; chip.textContent = model + ' ×';
-    chip.setAttribute('aria-label','移除 ' + model);
-    chip.addEventListener('click', () => {
-      if (busy) return;
-      selections.splice(selections.indexOf(model),1); renderSelections();
-    });
-    by('selected-models').append(chip);
+  by('account-count').textContent = `已选 ${selectedAccounts.size} / ${MAX_ACCOUNTS}`;
+  by('pelican').textContent = `运行鹈鹕 · ${selectedAccounts.size} 个请求`;
+  by('fingerprint').textContent = `运行指纹 · 最多 ${selectedAccounts.size * 3} 个请求`;
+  by('selected-model').textContent = selectedModel() || '尚未选择模型';
+  by('clear-accounts').disabled = busy || !selectedAccounts.size;
+  by('select-visible').disabled = busy || selectedAccounts.size >= MAX_ACCOUNTS || !matchingAccounts().some(a => !selectedAccounts.has(a.id));
+  by('account-note').textContent = `已选 ${selectedAccounts.size} 个账号（最多 ${MAX_ACCOUNTS}）；筛选不会取消已选账号。`;
+  for (const row of by('account-list').children) {
+    const checkbox = row.children[0];
+    if (!checkbox || checkbox.type !== 'checkbox') continue;
+    checkbox.checked = selectedAccounts.has(checkbox.value);
+    checkbox.disabled = busy || (!checkbox.checked && selectedAccounts.size >= MAX_ACCOUNTS);
+    row.dataset.selected = String(checkbox.checked);
   }
-  updateButtons();
 }
-function addModel(value) {
-  const model = value.trim();
-  if (!model || selections.includes(model) || busy) return;
-  if (selections.length >= MAX_MODELS) { status('一次最多选择 10 个模型。',true); return; }
-  selections.push(model);
-  by('model').value = '';
-  status('');
-  renderSelections();
+function renderAccounts() {
+  const list = by('account-list');
+  list.replaceChildren();
+  for (const account of matchingAccounts()) {
+    const row = document.createElement('label');
+    row.className = 'account-choice';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox'; checkbox.value = account.id;
+    const name = textSpan('account-choice-name', account.name);
+    if (account.provider) name.append(textSpan('account-choice-provider',account.provider));
+    checkbox.addEventListener('change', () => {
+      if (busy) { updateButtons(); return; }
+      if (checkbox.checked && selectedAccounts.size < MAX_ACCOUNTS) selectedAccounts.add(account.id);
+      else if (!checkbox.checked) selectedAccounts.delete(account.id);
+      updateButtons();
+    });
+    row.append(checkbox,name);
+    list.append(row);
+  }
+  if (!list.childElementCount) list.append(textSpan('account-empty',accounts.size ? '没有匹配的账号' : '暂无启用的账号'));
+  updateButtons();
 }
 async function catalog() {
   const epoch = ++catalogEpoch;
   by('model-catalog').replaceChildren();
+  by('model-catalog').value = '';
   option(by('model-catalog'), '请选择目录中的模型', '');
-  if (!val('key')) return;
+  if (!val('key')) { updateButtons(); return; }
   by('catalog-note').textContent = '正在读取模型目录…';
   try {
     const result = await ask('models',{key_id:val('key')});
     if (epoch !== catalogEpoch) return;
     for (const model of result.models ?? []) if (typeof model.id === 'string') option(by('model-catalog'), model.id, model.id);
-    by('catalog-note').textContent = '也可以手动输入该 Key 授权使用的模型 ID。';
+    by('catalog-note').textContent = '选择一个模型用于所有账号，或手动输入该 Key 授权的模型 ID。';
   } catch {
     if (epoch === catalogEpoch) by('catalog-note').textContent = '无法读取模型目录，可以手动输入模型 ID。';
   }
+  if (epoch === catalogEpoch) updateButtons();
 }
 function fact(name, value) {
   if (value === null || value === undefined || value === '') return;
@@ -101,7 +117,7 @@ function renderResult(kind, input, data) {
   by('source').textContent = '';
   by('full-preview').disabled = by('download').disabled = true;
   by('result-error').hidden = true;
-  by('result-title').textContent = input.model + (kind === 'pelican' ? ' · 鹈鹕动画' : ' · 模型指纹');
+  by('result-title').textContent = (input.account_name || input.account_id || '未知账号') + ' · ' + input.model + (kind === 'pelican' ? ' · 鹈鹕动画' : ' · 模型指纹');
   fact('账号', input.account_name ?? input.account_id);
   fact('Key', input.key_name);
   fact('请求型号', input.model);
@@ -169,7 +185,7 @@ function updateRow(card, state) {
   const label = labels[state] ?? '状态未知';
   const badge = textSpan('tag row-state',label); badge.dataset.state = state;
   tab.className = 'result-row';
-  tab.setAttribute('aria-label',input.model+' '+label+'，查看详情');
+  tab.setAttribute('aria-label',(input.account_name || input.account_id)+' '+input.model+' '+label+'，查看详情');
   const prediction = typeof data?.prediction === 'string' ? data.prediction : data?.prediction?.model;
   const summary = state==='partial' ? (data?.valid_samples ?? 0)+' / 3 样本' : state==='complete' ? (kind==='pelican'?'HTML 已生成':prediction ?? '无确定候选') : card.error ?? '—';
   const model = textSpan('row-model',input.model);
@@ -178,7 +194,7 @@ function updateRow(card, state) {
   account.append(textSpan('row-key','Key：'+(input.key_name || '未命名')));
   const time = textSpan('row-time',historyTime(input.created_at));
   time.append(textSpan('row-elapsed',formatTime(data?.elapsed_ms)));
-  tab.replaceChildren(model,account,badge,textSpan('row-summary',summary),time,textSpan('row-action','详情 ›'));
+  tab.replaceChildren(account,model,badge,textSpan('row-summary',summary),time,textSpan('row-action','详情 ›'));
 }
 function showCard(card) {
   activeCard = card; activeHistoryId = card.input.job_id;
@@ -190,7 +206,7 @@ function showCard(card) {
   } else {
     by('summary').replaceChildren(); by('candidates').hidden = true; by('candidates-wrap').hidden = true;
     by('preview-wrap').hidden = true; by('source').textContent = '';
-    by('result-title').textContent = card.input.model;
+    by('result-title').textContent = (card.input.account_name || card.input.account_id || '未知账号') + ' · ' + card.input.model;
     fact('账号',card.input.account_name || card.input.account_id);
     fact('Key',card.input.key_name); fact('时间',historyTime(card.input.created_at));
     by('result-error').textContent = card.error || (card.state==='complete' ? '正在读取结果详情…' : labels[card.state] || '暂无结果');
@@ -336,24 +352,25 @@ async function fetchHistory(offset = historyOffset) {
   }
 }
 async function run(kind, chosenPrompt = prompt()) {
-  if (busy || !val('account') || !val('key') || !selections.length) return;
+  if (busy || !selectedAccounts.size || !val('key') || !selectedModel()) return;
   if (kind === 'pelican' && !chosenPrompt?.trim()) return;
-  const models = [...selections];
-  const targeting = {account_id:val('account'),key_id:val('key')};
-  if (accountNames.has(targeting.account_id)) targeting.account_name = accountNames.get(targeting.account_id);
+  // Take an immutable batch snapshot; no changing the Key/model/target during requests.
+  const targets = [...selectedAccounts].map(id => accounts.get(id)).filter(Boolean);
+  const model = selectedModel();
+  const targeting = {key_id:val('key')};
   if (keyNames.has(targeting.key_id)) targeting.key_name = keyNames.get(targeting.key_id);
   if (kind === 'pelican') lastPrompt = chosenPrompt;
   busy = true; updateButtons();
   let completed = 0, failed = false;
   try {
-    for (const [index,model] of models.entries()) {
-      const input = {...targeting,model,job_id:newJobId(),...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
+    for (const [index,account] of targets.entries()) {
+      const input = {...targeting,account_id:account.id,account_name:account.name,model,job_id:newJobId(),...(kind === 'pelican' ? {prompt:chosenPrompt} : {})};
       const card = bindCard({kind,input:{...input,created_at:Date.now()},detailLoaded:true});
       updateRow(card,kind==='pelican'?'queued':'running');
       cards.push(card);
       if (cards.length > 50) cards.shift();
       paintRows(); showCard(card);
-      const progress = text => status(`${index+1} / ${models.length} · ${model} · ${text}`);
+      const progress = text => status(`${index+1} / ${targets.length} · ${account.name} · ${model} · ${text}`);
       progress('正在测试');
       try {
         card.data = kind === 'pelican' ? await runPelican(input,progress,card) : await ask(kind,input);
@@ -361,7 +378,7 @@ async function run(kind, chosenPrompt = prompt()) {
         updateRow(card,incomplete?'partial':'complete');
         if (activeCard === card) showCard(card);
         if (incomplete) {
-          status('检测未取得完整样本。已停止本批次，剩余模型未发送请求。',true);
+          status('检测未取得完整样本。已停止本批次，剩余账号未发送请求。',true);
           failed = true; break;
         }
         completed++;
@@ -369,13 +386,13 @@ async function run(kind, chosenPrompt = prompt()) {
         card.data = null; card.error = error.message || '测试失败';
         updateRow(card,'failed');
         if (activeCard === card) showCard(card);
-        status(`${model}：${card.error}（剩余模型未发送请求）`,true);
+        status(`${account.name} · ${model}：${card.error}（剩余账号未发送请求）`,true);
         failed = true; break;
       } finally {
         void fetchHistory(0);
       }
     }
-    if (!failed) status(`测试完成（${completed} / ${models.length}）。`);
+    if (!failed) status(`测试完成（${completed} / ${targets.length}）。`);
   } finally { busy = false; updateButtons(); }
 }
 async function start() {
@@ -386,11 +403,27 @@ async function start() {
   by('history-next').addEventListener('click', () => void fetchHistory(historyOffset+HISTORY_PAGE));
   void fetchHistory();
   by('prompt').addEventListener('input',updateButtons);
-  by('model').addEventListener('keydown',event => { if (event.key === 'Enter') { event.preventDefault(); addModel(val('model')); } });
-  by('add-model').addEventListener('click',() => addModel(val('model')));
-  by('add-catalog').addEventListener('click',() => addModel(val('model-catalog')));
-  by('account').addEventListener('change',updateButtons);
-  by('key').addEventListener('change',() => { by('model').value = ''; selections.length = 0; renderSelections(); void catalog(); });
+  by('account-search').addEventListener('input',renderAccounts);
+  by('select-visible').addEventListener('click',() => {
+    if (busy) return;
+    for (const a of matchingAccounts()) {
+      if (selectedAccounts.size >= MAX_ACCOUNTS) break;
+      selectedAccounts.add(a.id);
+    }
+    updateButtons();
+  });
+  by('clear-accounts').addEventListener('click',() => {
+    if (!busy) { selectedAccounts.clear(); updateButtons(); }
+  });
+  by('model').addEventListener('input',() => {
+    if (val('model').trim()) by('model-catalog').value = '';
+    updateButtons();
+  });
+  by('model-catalog').addEventListener('change',() => {
+    if (val('model-catalog')) by('model').value = '';
+    updateButtons();
+  });
+  by('key').addEventListener('change',() => { by('model').value = ''; by('model-catalog').value = ''; void catalog(); updateButtons(); });
   by('pelican').addEventListener('click',() => void run('pelican'));
   by('fingerprint').addEventListener('click',() => void run('fingerprint'));
   by('reset').addEventListener('click',() => { by('prompt').value = DEFAULT_PROMPT; updateButtons(); });
@@ -429,14 +462,14 @@ async function start() {
   try {
     const opts = await ask('accounts');
     for (const a of opts.accounts ?? []) if (a.enabled !== false) {
-      if (typeof a.name === 'string' && a.name) accountNames.set(a.id,a.name);
-      option(by('account'),a.name + (a.provider ? ' · '+a.provider : ''),a.id);
+      if (typeof a.id === 'string' && a.id) accounts.set(a.id,{id:a.id,name:a.name || a.id,provider:a.provider});
     }
     for (const k of opts.keys ?? []) {
       if (typeof k.name === 'string' && k.name) keyNames.set(k.id,k.name);
       option(by('key'),k.name,k.id);
     }
-    if (!val('account') || !val('key')) status('没有找到启用的账号或可用的测试 Key。',true);
+    renderAccounts();
+    if (!accounts.size || !val('key')) status('没有找到启用的账号或可用的测试 Key。',true);
     await catalog();
   } catch (error) { status(error.message,true); }
   updateButtons();

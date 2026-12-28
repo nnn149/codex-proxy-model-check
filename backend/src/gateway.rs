@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 
 const PROTOCOL: &str = "openai";
 const MAX_OUTPUT: usize = 256 * 1024;
-// Codex Proxy RS v3.67.0 RpcLimits::maximum_buffered_body_bytes.
+// Keep read batches bounded to 1 MiB (RPC v9 allows larger execution payloads).
 const STREAM_READ_LIMIT: u32 = 1024 * 1024;
 
 fn map_error(error: PluginFault) -> (u16, String) {

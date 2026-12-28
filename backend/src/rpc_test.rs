@@ -68,9 +68,10 @@ impl Peer {
             },
         }))
         .await;
-        let Message::Ready { call_budgets, .. } = peer.receive().await.message else {
+        let Message::Ready { protocol_version, call_budgets, .. } = peer.receive().await.message else {
             panic!("预期插件握手完成");
         };
+        assert_eq!(protocol_version, 9, "v0.1.7 must negotiate RPC v9");
         peer.budgets = ResolvedCallBudgets::resolve(&call_budgets).unwrap();
         peer
     }

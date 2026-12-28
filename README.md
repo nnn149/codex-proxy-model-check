@@ -2,9 +2,13 @@
 
 Codex Proxy RS 管理页插件。手动选择多个已启用账号、一个获准访问所选账号的 Client Key 和一个统一评测模型，运行鹈鹕动画测试或 Dubias 模型指纹评分。从 v0.1.6 起支持多选账号（每批最多 10 个），使用同一个模型及授权 Key 按选中顺序逐个测试；每个账号有独立记录。控制台直接使用宿主主题 Token，自动匹配浅色、深色和自定义配色，采用紧凑表单、状态表格和对比摘要；仍为原生 HTML/CSS/JS，无额外前端依赖。插件本身不创建 Key、不更改账号或调度配置、不会自动发起定时测试或未经用户选择的账号测试。模型调用会产生真实用量。
 
+## 宿主兼容性（RPC v9）
+
+Codex Proxy RS v3.70.0 起仅支持插件 RPC v9。Model Check **v0.1.7** 使用 v3.70.0 的 SDK 和同提交 CLI 重新编译、打包；不只是修改包内协议号。若你的宿主仍是 v3.67.0（RPC v7），继续使用 v0.1.6，不要安装 v0.1.7。历史与指纹缓存仍使用原数据目录；保留原有 Docker 数据挂载，不需要卸载旧插件或手动清空历史。后续宿主再次升级 RPC 时需要对应版本的插件。
+
 ## 使用
 
-1. 使用支持管理扩展 v2、账号数据和指定账号模型回调的 Codex Proxy RS。构建目标基于官方 Workbench 对应的 SDK 提交 `8c8618aa0f841638262262e3338c115bc075f125`；清单声明 `>=3.33.0, <4.0.0`。实际启用前请在你的宿主版本验证。
+1. 使用支持管理扩展 v2、账号数据和指定账号模型回调的 Codex Proxy RS。构建目标固定为官方 v3.70.0 SDK 提交 `e110812fe1b6726459ce709ec11e7cb4f59c9643`（RPC v9）；清单声明 `>=3.70.0, <4.0.0`。实际启用前请验证宿主支持 RPC v9。
 2. 在插件管理中上传对应操作系统/架构的 `.tar.gz`，核对来源、版本和 SHA-256。宿主以完整信任模式运行插件，不提供进程权限隔离。发布 GitHub Release 并附上匹配平台的安装包后，也可以在「安装 → GitHub」输入 `owner/repo`；只有源码的仓库不能用于安装。
 3. 打开「模型评测」，多选已启用账号（支持搜索、选择筛选结果和清空），再选择一个授权 Key 与一个模型（目录或自定义 ID）。Key 必须授权所有所选账号。任何一项失败或样本不足时停止当前批次，不自动重试或替换账号。建议在测试环境使用有预算上限的专用 Key；插件不会创建或改写 Key。
 4. 「鹈鹕测试」每个选定账号发送一次请求，提示词可编辑、重置。管理页提交任务后短轮询；宿主的维护处理器仅领取用户主动提交的单次任务，通常在 30 秒内开始，执行最长 10 分钟（上游自身期限可能更短）。插件停用或重启会中断任务，结果未知时先查看模型调用记录，不会自动重试。从 v0.1.5 起，在「评测记录」中查看详情后可以打开独立的完整 HTML 预览，原始页面的 SVG、CSS 与内联 JavaScript 动画可以播放，不再提取或过滤 SVG 元素。预览仅由当前管理员访问，宿主使用不透明来源的 CSP sandbox 隔离脚本，禁止访问后台 Cookie、存储、管理桥、外部资源及网络请求；依赖外部 CDN 或受限浏览器接口的效果仍可能不同。也可复制或下载原始 HTML（自动去除外层 Markdown 代码围栏）。使用 HTTPS 的宿主可在确认后直接打开新标签页或触发浏览器下载；HTTP 私有部署受宿主弹窗限制，可复制已授权地址在同一已登录浏览器新标签页打开，无需改部署配置。下载到本地的文件不再受宿主隔离保护，请谨慎执行。
@@ -18,7 +22,7 @@ v0.1.4 将鹈鹕模型回调改为宿主流式读取与本地有界聚合，避�
 
 ## Linux x86_64 兼容性
 
-- 使用 `v0.1.1` 或更新版本。之前编译的 `0.1.0` Linux 包依赖 glibc 2.38，不能在 [Codex Proxy RS v3.67.0 的 Debian 12（Bookworm）官方 Docker 镜像](https://github.com/zyycn/codex-proxy-rs/blob/v3.67.0/deploy/Dockerfile#L37-L47)启动。
+- 使用与宿主 RPC 协议匹配的 Release：v3.70.0 使用 v0.1.7，旧 v3.67.0 使用 v0.1.6。早期 `0.1.0` 包依赖过高的 glibc 2.38；当前在 [v3.70.0 的 Debian 12（Bookworm）官方 Docker 镜像](https://github.com/zyycn/codex-proxy-rs/blob/v3.70.0/deploy/Dockerfile)验证。
 - 为该镜像发布 Linux x86_64 安装包时，请在 Debian 12 基线上编译，或明确用其 sysroot 交叉链接。用 `readelf --version-info` 确认没有高于 `GLIBC_2.36` 的依赖，并在目标网关验证安装、插件启动和管理桥。
 
 ## 编译与测试
@@ -26,7 +30,7 @@ v0.1.4 将鹈鹕模型回调改为宿主流式读取与本地有界聚合，避�
 - 工具链：Rust 1.99.1；宿主 SDK 和 Dubias SDK 都在 Cargo 文件中固定。
 - 后端：`cargo test --locked --manifest-path backend/Cargo.toml`
 - 前端：`node --check frontend/app.js`、`node frontend-tests/smoke.cjs`、`node frontend-tests/full-preview.cjs`。多账号前端测试覆盖筛选保留所选账号、单选模型、按账号顺序请求、失败停止和移动端布局。前端测试使用 `frontend-tests/` 中的模拟宿主，不接触真实账号；官方 Docker 烟雾测试额外验证独立预览的管理员身份、CSP、附件下载和真实 Chrome 中的脚本动画与隔离。
-- 打包：按[官方 CLI 文档](https://github.com/zyycn/codex-proxy-rs/blob/8c8618aa0f841638262262e3338c115bc075f125/backend/apps/plugin-cli/README.md)安装同一提交的 `cpr-plugin`，运行 `./scripts/package.sh`。将对应架构的包上传到测试网关。
+- 打包：按[官方 CLI 文档](https://github.com/zyycn/codex-proxy-rs/blob/e110812fe1b6726459ce709ec11e7cb4f59c9643/backend/apps/plugin-cli/README.md)安装同一提交的 `cpr-plugin`，运行 `./scripts/package.sh`。将对应架构的包上传到测试网关。
 - 账号隔离验收：在测试网关准备两个可区分的授权模拟账号。选择 A，宿主日志应只出现 A；让 A 不可用后重跑，不能走 B。插件 RPC 测试验证了请求只携带 A 且不会发出第二个请求；这不替代宿主部署联调。
 
 ## 实现边界
